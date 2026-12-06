@@ -12,9 +12,11 @@ static const char MQTT_PAGE_HEAD[] PROGMEM =
   "<!DOCTYPE html><html><head><meta charset=utf-8>"
   "<meta name=viewport content=\"width=device-width,initial-scale=1\">"
   "<title>GyverLamp MQTT</title></head><body>"
-  "<h3>MQTT</h3>"
+  "<h3>MQTT и OTA</h3>"
   "<p>Хост — DNS-имя или IP. Пустой хост выключает MQTT. Порт по умолчанию 1883. TLS нет: "
   "лампа ходит на брокер по обычному MQTT и заново резолвит имя при каждом подключении.</p>"
+  "<p>Пароль OTA включает прошивку по Wi-Fi (имя LedLamp- и chip id, порт 8266). "
+  "Пустое поле OTA выключает. Пароль в прошивку не зашит.</p>"
   "<p>Идентификатор: <b>LedLamp_";
 
 static const char MQTT_PAGE_FORM[] PROGMEM =
@@ -30,6 +32,9 @@ static const char MQTT_PAGE_USER[] PROGMEM =
 
 static const char MQTT_PAGE_PASS[] PROGMEM =
   "\"><br>Пароль<br><input name=pass maxlength=40 type=password value=\"";
+
+static const char MQTT_PAGE_OTA[] PROGMEM =
+  "\"><br>Пароль OTA<br><input name=ota maxlength=40 type=password value=\"";
 
 static const char MQTT_PAGE_TAIL[] PROGMEM =
   "\"><br><br><button type=submit>Сохранить и перезагрузить</button></form>"
@@ -100,10 +105,12 @@ void handleMqttPage()
   EepromManager::LoadMqtt(&cfg);
   char portBuf[8];
   char chip[9];
+  char otaPass[OTA_PASS_LEN + 1];
   snprintf_P(portBuf, sizeof(portBuf), PSTR("%u"), cfg.port);
   snprintf_P(chip, sizeof(chip), PSTR("%08X"), ESP.getChipId());
+  EepromManager::LoadOtaPassword(otaPass, sizeof(otaPass));
 
-  const size_t cap = 2048;
+  const size_t cap = 2560;
   char* page = (char*)malloc(cap);
   if (page == NULL)
   {
@@ -122,6 +129,8 @@ void handleMqttPage()
   n = mqttAppendEscaped(page, cap, n, cfg.user);
   n = mqttAppendP(page, cap, n, MQTT_PAGE_PASS);
   n = mqttAppendEscaped(page, cap, n, cfg.pass);
+  n = mqttAppendP(page, cap, n, MQTT_PAGE_OTA);
+  n = mqttAppendEscaped(page, cap, n, otaPass);
   n = mqttAppendP(page, cap, n, MQTT_PAGE_TAIL);
   (void)n;
 
@@ -148,6 +157,9 @@ void handleMqttSave()
   }
   cfg.port = (uint16_t)port;
   EepromManager::SaveMqtt(&cfg);
+  char otaPass[OTA_PASS_LEN + 1];
+  mqttHttp->arg("ota").toCharArray(otaPass, sizeof(otaPass));
+  EepromManager::SaveOtaPassword(otaPass);
 
   mqttHttp->send_P(200, PSTR("text/html"), PSTR("<meta charset=utf-8><p>Сохранено. Лампа перезагружается.</p>"));
   delay(300);
@@ -201,6 +213,16 @@ void reopenConfigPortal()
   #endif
   wifiManager.startConfigPortal(AP_NAME, AP_PASS);
   ESP.restart();
+}
+
+void mqttSuspendForOta()
+{
+  MqttManager::suspendForOta();
+}
+
+void mqttResumeAfterOta()
+{
+  MqttManager::resumeAfterOta();
 }
 
 #endif

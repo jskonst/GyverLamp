@@ -264,8 +264,23 @@ bool AsyncClient::connect(IPAddress ip, uint16_t port){
 #endif
   tcp_arg(pcb, this);
   tcp_err(pcb, &_s_error);
-  size_t err = tcp_connect(pcb, &addr, port,(tcp_connected_fn)&_s_connected);
-  return (ERR_OK == err);
+  // pcb нужен сразу: до колбэка _connected() _pcb был NULL, и close(true)
+  // в SYN_SENT ничего не закрывал. Сегмент SYN оставался в ретрансмитте,
+  // а следующий connect() выделял второй pcb и слал второй SYN.
+  _pcb = pcb;
+  err_t err = tcp_connect(pcb, &addr, port,(tcp_connected_fn)&_s_connected);
+  if (err != ERR_OK) {
+    tcp_arg(pcb, NULL);
+    tcp_sent(pcb, NULL);
+    tcp_recv(pcb, NULL);
+    tcp_err(pcb, NULL);
+    tcp_poll(pcb, NULL, 0);
+    _pcb = NULL;
+    tcp_abort(pcb);
+    return false;
+  }
+  // Ошибка прямо из tcp_connect уже освободила pcb через _error().
+  return _pcb != NULL;
 }
 
 #if ASYNC_TCP_SSL_ENABLED
@@ -499,6 +514,15 @@ void AsyncClient::_close(){
       tcp_ssl_free(_pcb);
     }
 #endif
+    // tcp_close() в SYN_SENT возвращает ERR_OK, но на lwIP этой сборки pcb с
+    // неподтверждённым SYN может остаться в tcp_active_pcbs: сегмент не снимается.
+    // Обнуление _pcb его теряет, SYN продолжает уходить, следующий connect()
+    // добавляет второй. tcp_abort() всегда вынимает pcb и освобождает сегмент,
+    // поэтому в полёте не больше одного SYN. Колбэк ошибки зовёт onDisconnect один раз.
+    if (_pcb->state == SYN_SENT) {
+      abort();
+      return;
+    }
     clearTcpCallbacks(_pcb);
     err_t err = tcp_close(_pcb);
     if(ERR_OK == err) {

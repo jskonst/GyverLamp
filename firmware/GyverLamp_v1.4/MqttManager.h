@@ -55,6 +55,16 @@ struct MqttDiscoverySlot
   size_t len;
 };
 
+// Два буфера состояния: пока нет PUBACK, байты может держать lwIP.
+// По таймауту публикуем свежее состояние из другого буфера и не затираем тот, что уже отдан в TCP.
+struct MqttStateSlot
+{
+  char data[MAX_UDP_BUFFER_SIZE];
+  uint16_t packetId;
+  uint32_t since;
+  bool held;
+};
+
 
 class MqttManager
 {
@@ -67,9 +77,11 @@ class MqttManager
     static void onMqttConnect(bool sessionPresent);
     static void onMqttDisconnect(AsyncMqttClientDisconnectReason reason);
     static void onMqttMessage(char *topic, char* payload, AsyncMqttClientMessageProperties properties, size_t len, size_t index, size_t total);
-    static bool publish(const char *topic, const char *value, size_t length = 0, uint8_t publishQos = 0);
+    static uint16_t publish(const char *topic, const char *value, size_t length = 0, uint8_t publishQos = 0);
     static void onMqttPublish(uint16_t packetId);
     static void publishState();
+    static void suspendForOta();
+    static void resumeAfterOta();
     static bool needToPublish;
     static char mqttBuffer[MAX_UDP_BUFFER_SIZE];
   private:
@@ -115,12 +127,14 @@ class MqttManager
     static uint8_t discoveryStep;
     static bool discoveryBuilt;
     static MqttDiscoverySlot discoverySlots[3];
-    static char stateInFlight[MAX_UDP_BUFFER_SIZE];
+    static MqttStateSlot stateSlots[2];
     static char stateQueued[2][MAX_UDP_BUFFER_SIZE];
     static uint8_t stateQHead;
     static uint8_t stateQCount;
     static bool stateBusy;
+    static int8_t stateBusySlot;
     static uint32_t stateBusySince;
+    static bool suspended;
     static void serviceDns();
     static void serviceConnect();
     static void serviceOutbound();
@@ -134,6 +148,8 @@ class MqttManager
     static bool publishDiscoveryStep();
     static void enqueueState(const char* text);
     static void flushState();
+    static void releaseStateSlots();
+    static int pickStateSlot();
     static bool dnsSkipName(const uint8_t* buf, int len, int& pos);
     static bool dnsReadA(const uint8_t* buf, int len, IPAddress& ip);
     static SendCurrentDelegate sendCurrentDelegate;
@@ -249,7 +265,7 @@ void MqttManager::setupMqtt(AsyncMqttClient* mqttClient, char* lampInputBuffer, 
 
 void MqttManager::mqttLoop()
 {
-  if (!enabled || mqttClient == NULL || mqttServer == NULL)
+  if (suspended || !enabled || mqttClient == NULL || mqttServer == NULL)
   {
     return;
   }
@@ -257,7 +273,7 @@ void MqttManager::mqttLoop()
   if (linkDown && !mqttClient->connected())
   {
     freeDiscovery();                                        // pcb уже снят, lwIP не держит payload
-    stateBusy = false;
+    releaseStateSlots();
     stateQHead = 0;
     stateQCount = 0;
     needSubCmnd = false;
@@ -413,16 +429,16 @@ void MqttManager::serviceConnect()
     mqttConnecting = false;
     return;
   }
-  // connected() ложен и на рукопожатии TCP/CONNACK. Повторный connect() через 2 с
-  // открывал второй сокет: брокер писал session taken over и рвал сессию до PINGREQ.
+  // connected() ложен и на рукопожатии TCP/CONNACK. Повторный connect(), пока SYN
+  // ещё в полёте, оставлял второй pcb: close(true) в SYN_SENT не всегда снимал первый.
   if (mqttConnecting)
   {
-    if (millis() - connectStartedAt < MQTT_CONNECT_TIMEOUT_MS)
+    if ((uint32_t)(millis() - connectStartedAt) < MQTT_CONNECT_TIMEOUT_MS)
     {
       return;
     }
     mqttConnecting = false;
-    mqttClient->disconnect(true);                           // onMqttDisconnect отложит следующую попытку
+    mqttClient->disconnect(true);                           // снимет единственный SYN; onMqttDisconnect отложит следующую попытку
     return;
   }
   if ((int32_t)(millis() - nextConnectAt) < 0)
@@ -442,12 +458,13 @@ void MqttManager::serviceConnect()
   #endif
 
   mqttClient->setServer(lastGoodIp, mqttPort);
-  mqttClient->connect();
+  // Флаг до connect(): если рукопожатие синхронно оборвалось, onMqttDisconnect уже снял его.
   mqttConnecting = true;
   connectStartedAt = millis();
+  mqttClient->connect();                                    // второй SYN не уйдёт, пока первый pcb ещё жив
 }
 
-bool MqttManager::publish(const char *topic, const char *value, size_t length, uint8_t publishQos)
+uint16_t MqttManager::publish(const char *topic, const char *value, size_t length, uint8_t publishQos)
 {
   if (mqttClient != NULL && mqttClient->connected() && topic != NULL && value != NULL)
   {
@@ -474,10 +491,10 @@ bool MqttManager::publish(const char *topic, const char *value, size_t length, u
     }
     #endif
 
-    return mqttClient->publish(topic, publishQos, true, value, length) != 0;
+    return mqttClient->publish(topic, publishQos, true, value, length);
   }
 
-  return false;
+  return 0;
 }
 
 void MqttManager::onMqttConnect(bool sessionPresent)
@@ -511,7 +528,7 @@ void MqttManager::onMqttDisconnect(AsyncMqttClientDisconnectReason reason)
   linkDown = true;
   hasConnectedIp = false;
   mqttConnecting = false;
-  stateBusy = false;                                        // TCP-соединения больше нет, указатели не удерживаются
+  releaseStateSlots();                                      // pcb снят, буферы состояния можно занять снова
   {
     uint32_t wait = connectBackoff;
     growBackoff(connectBackoff);
@@ -524,8 +541,19 @@ void MqttManager::onMqttDisconnect(AsyncMqttClientDisconnectReason reason)
 
 void MqttManager::onMqttPublish(uint16_t packetId)
 {
-  (void)packetId;
-  stateBusy = false;                                        // PUBACK: lwIP уже отпустил stateInFlight
+  for (uint8_t i = 0; i < 2; i++)
+  {
+    if (stateSlots[i].held && stateSlots[i].packetId == packetId)
+    {
+      stateSlots[i].held = false;                          // PUBACK: этот буфер lwIP уже отпустил
+      if (stateBusySlot == (int8_t)i)
+      {
+        stateBusy = false;
+        stateBusySlot = -1;
+      }
+      return;
+    }
+  }
 }
 
 void MqttManager::onMqttMessage(char* topic, char* payload, AsyncMqttClientMessageProperties properties, size_t len, size_t index, size_t total)
@@ -584,6 +612,20 @@ void MqttManager::enqueueState(const char* text)
   {
     return;
   }
+  // В очереди держим один актуальный CURR: промежуточные кадры не вытесняют более новый.
+  if (strncmp_P(text, PSTR("CURR"), 4) == 0)
+  {
+    for (uint8_t n = 0; n < stateQCount; n++)
+    {
+      uint8_t idx = (uint8_t)((stateQHead + n) % 2);
+      if (strncmp_P(stateQueued[idx], PSTR("CURR"), 4) == 0)
+      {
+        strncpy(stateQueued[idx], text, MAX_UDP_BUFFER_SIZE - 1);
+        stateQueued[idx][MAX_UDP_BUFFER_SIZE - 1] = '\0';
+        return;
+      }
+    }
+  }
   if (stateQCount >= 2)
   {
     uint8_t newest = (uint8_t)((stateQHead + stateQCount - 1) % 2);
@@ -597,27 +639,101 @@ void MqttManager::enqueueState(const char* text)
   stateQCount++;
 }
 
+void MqttManager::releaseStateSlots()
+{
+  stateSlots[0].held = false;
+  stateSlots[1].held = false;
+  stateBusy = false;
+  stateBusySlot = -1;
+}
+
+int MqttManager::pickStateSlot()
+{
+  for (uint8_t i = 0; i < 2; i++)
+  {
+    if (!stateSlots[i].held)
+    {
+      return (int)i;
+    }
+  }
+  // Оба буфера ещё числятся отданными в TCP. Берём тот, что старше таймаута PUBACK:
+  // на живом соединении сегмент к этому моменту уже подтверждён, более новый не трогаем.
+  uint8_t older = ((uint32_t)(millis() - stateSlots[0].since) >= (uint32_t)(millis() - stateSlots[1].since)) ? 0U : 1U;
+  if ((uint32_t)(millis() - stateSlots[older].since) < MQTT_STATE_ACK_TIMEOUT_MS)
+  {
+    return -1;
+  }
+  stateSlots[older].held = false;
+  return (int)older;
+}
+
 void MqttManager::flushState()
 {
-  if (stateBusy && millis() - stateBusySince >= MQTT_STATE_ACK_TIMEOUT_MS)
-  {
-    stateBusy = false;                                      // PUBACK не пришёл, но TCP жив — иначе очередь состояния замирает
-  }
-  if (stateBusy || stateQCount == 0 || mqttClient == NULL || !mqttClient->connected() || topicOutput == NULL)
+  if (mqttClient == NULL || !mqttClient->connected() || topicOutput == NULL)
   {
     return;
   }
-  strncpy(stateInFlight, stateQueued[stateQHead], MAX_UDP_BUFFER_SIZE - 1);
-  stateInFlight[MAX_UDP_BUFFER_SIZE - 1] = '\0';
-  // QoS 1: onMqttPublish придёт после PUBACK, когда lwIP уже не ссылается на stateInFlight.
-  if (!publish(topicOutput, stateInFlight, strlen(stateInFlight), 1))
+
+  if (stateBusy && stateBusySlot >= 0 &&
+      (uint32_t)(millis() - stateBusySince) >= MQTT_STATE_ACK_TIMEOUT_MS)
+  {
+    int8_t stalled = stateBusySlot;
+    stateBusy = false;                                      // PUBACK не пришёл, TCP при этом жив — не держим очередь вечно
+    stateBusySlot = -1;
+    // Буфер stalled не переписываем: его ещё может читать lwIP. Свежее состояние уйдёт из другого слота.
+    if (stateQCount == 0 && stateSlots[stalled].data[0] != '\0')
+    {
+      enqueueState(stateSlots[stalled].data);               // повторить последнее, если новее ничего не скопилось
+    }
+  }
+
+  if (stateBusy || stateQCount == 0)
   {
     return;
+  }
+
+  int slot = pickStateSlot();
+  if (slot < 0)
+  {
+    return;
+  }
+
+  strncpy(stateSlots[slot].data, stateQueued[stateQHead], MAX_UDP_BUFFER_SIZE - 1);
+  stateSlots[slot].data[MAX_UDP_BUFFER_SIZE - 1] = '\0';
+  // QoS 1: onMqttPublish с тем же packetId значит, что lwIP отпустил этот слот.
+  uint16_t packetId = publish(topicOutput, stateSlots[slot].data, strlen(stateSlots[slot].data), 1);
+  if (packetId == 0)
+  {
+    return;                                                 // очередь не сдвигаем, слот не помечаем занятым
   }
   stateQHead = (uint8_t)((stateQHead + 1) % 2);
   stateQCount--;
+  stateSlots[slot].packetId = packetId;
+  stateSlots[slot].since = millis();
+  stateSlots[slot].held = true;
   stateBusy = true;
-  stateBusySince = millis();
+  stateBusySlot = (int8_t)slot;
+  stateBusySince = stateSlots[slot].since;
+}
+
+void MqttManager::suspendForOta()
+{
+  suspended = true;
+  if (mqttClient != NULL && mqttClient->connected() && topicAvailability != NULL)
+  {
+    mqttClient->publish(topicAvailability, 0, true, MqttOffline, strlen(MqttOffline));
+  }
+  if (mqttClient != NULL)
+  {
+    mqttClient->disconnect(true);                           // сокет закрыт, публикаций во время записи flash нет
+  }
+  releaseStateSlots();
+}
+
+void MqttManager::resumeAfterOta()
+{
+  suspended = false;
+  nextConnectAt = millis();
 }
 
 void MqttManager::publishState()
