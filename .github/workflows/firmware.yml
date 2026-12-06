@@ -1,0 +1,111 @@
+# Builds PlatformIO env nodemcuv2 only. Do not switch this to a bare `pio run`:
+# other envs (for example an OTA env that needs LAMP_OTA_PASSWORD) must not
+# be built here. The release asset is this same binary.
+
+name: Firmware
+
+on:
+  push:
+    branches:
+      - "**"
+    tags:
+      - "v*"
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: firmware-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build nodemcuv2
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      # Artifact upload and the pip/PlatformIO cache use the Actions API.
+      actions: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Cache pip and PlatformIO
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/pip
+            ~/.platformio
+          key: ${{ runner.os }}-pip-platformio-${{ hashFiles('platformio.ini') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-platformio-
+
+      - name: Install PlatformIO
+        run: python -m pip install --upgrade platformio
+
+      - name: Build firmware
+        run: pio run -e nodemcuv2
+
+      - name: Collect firmware binary
+        run: |
+          test -f .pio/build/nodemcuv2/firmware.bin
+          mkdir -p dist
+          cp .pio/build/nodemcuv2/firmware.bin dist/GyverLamp-nodemcuv2.bin
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: GyverLamp-nodemcuv2
+          path: dist/GyverLamp-nodemcuv2.bin
+          if-no-files-found: error
+
+  release:
+    name: GitHub Release
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Download firmware
+        uses: actions/download-artifact@v8
+        with:
+          name: GyverLamp-nodemcuv2
+          path: dist
+
+      - name: Name release asset
+        run: |
+          set -euo pipefail
+          mapfile -t bins < <(find dist -type f -name 'GyverLamp-nodemcuv2.bin' | sort)
+          if [[ ${#bins[@]} -ne 1 ]]; then
+            echo "expected one firmware binary, found ${#bins[@]}"
+            find dist -type f -print
+            exit 1
+          fi
+          mv "${bins[0]}" "dist/GyverLamp-${GITHUB_REF_NAME}-nodemcuv2.bin"
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          asset="dist/GyverLamp-${tag}-nodemcuv2.bin"
+          notes="Прошивка ESP8266, окружение PlatformIO nodemcuv2 (NodeMCU v2/v3 и Wemos D1 mini, 4 МБ)."
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" "$asset" --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$tag" "$asset" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "GyverLamp ${tag}" \
+              --notes "$notes"
+          fi
