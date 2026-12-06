@@ -44,6 +44,15 @@ static const uint32_t MQTT_BACKOFF_MAX_MS        = 60000UL;
 static const uint32_t MQTT_DNS_WAIT_MS           = 300UL;
 static const uint32_t MQTT_DNS_REFRESH_MS        = 180000UL;
 
+// Один слот discovery живёт, пока lwIP не отпустил указатели (до disconnect).
+// AsyncMqttClient 0.8.2 пишет в TCP без TCP_WRITE_FLAG_COPY.
+struct MqttDiscoverySlot
+{
+  char topic[80];
+  char* payload;
+  size_t len;
+};
+
 
 class MqttManager
 {
@@ -56,7 +65,8 @@ class MqttManager
     static void onMqttConnect(bool sessionPresent);
     static void onMqttDisconnect(AsyncMqttClientDisconnectReason reason);
     static void onMqttMessage(char *topic, char* payload, AsyncMqttClientMessageProperties properties, size_t len, size_t index, size_t total);
-    static bool publish(const char *topic, const char *value, size_t length = 0);
+    static bool publish(const char *topic, const char *value, size_t length = 0, uint8_t publishQos = 0);
+    static void onMqttPublish(uint16_t packetId);
     static void publishState();
     static bool needToPublish;
     static char mqttBuffer[MAX_UDP_BUFFER_SIZE];
@@ -99,9 +109,13 @@ class MqttManager
     static bool rediscover;
     static bool linkDown;
     static uint8_t discoveryStep;
-    static char* discoveryBuf;
-    static size_t discoveryLen;
-    static char discoveryTopic[72];
+    static bool discoveryBuilt;
+    static MqttDiscoverySlot discoverySlots[3];
+    static char stateInFlight[MAX_UDP_BUFFER_SIZE];
+    static char stateQueued[2][MAX_UDP_BUFFER_SIZE];
+    static uint8_t stateQHead;
+    static uint8_t stateQCount;
+    static bool stateBusy;
     static void serviceDns();
     static void serviceConnect();
     static void serviceOutbound();
@@ -111,8 +125,10 @@ class MqttManager
     static void noteResolved(const IPAddress& ip);
     static void growBackoff(uint32_t& backoff);
     static void freeDiscovery();
-    static bool prepareDiscovery(PGM_P payload);
+    static bool buildDiscoverySlots();
     static bool publishDiscoveryStep();
+    static void enqueueState(const char* text);
+    static void flushState();
     static bool dnsSkipName(const uint8_t* buf, int len, int& pos);
     static bool dnsReadA(const uint8_t* buf, int len, IPAddress& ip);
     static SendCurrentDelegate sendCurrentDelegate;
@@ -219,6 +235,7 @@ void MqttManager::setupMqtt(AsyncMqttClient* mqttClient, char* lampInputBuffer, 
   mqttClient->onConnect(onMqttConnect);
   mqttClient->onDisconnect(onMqttDisconnect);
   mqttClient->onMessage(onMqttMessage);
+  mqttClient->onPublish(onMqttPublish);
   MqttManager::enabled = mqttServer[0] != '\0';
 }
 
@@ -231,7 +248,10 @@ void MqttManager::mqttLoop()
 
   if (linkDown && !mqttClient->connected())
   {
-    freeDiscovery();
+    freeDiscovery();                                        // pcb уже снят, lwIP не держит payload
+    stateBusy = false;
+    stateQHead = 0;
+    stateQCount = 0;
     needSubCmnd = false;
     needSubHa = false;
     needOnline = false;
@@ -337,6 +357,13 @@ void MqttManager::serviceDns()
     {
       closeDns();
       dnsWaiting = false;
+      // Запасной резолвер ядра. Таймаут 300 мс — верхняя граница блокировки, и только после своего UDP-запроса.
+      IPAddress fallback;
+      if (WiFi.hostByName(mqttServer, fallback, MQTT_DNS_WAIT_MS) == 1 && (uint32_t)fallback != 0)
+      {
+        noteResolved(fallback);
+        return;
+      }
       dnsServerIndex ^= 1U;
       growBackoff(dnsBackoff);
       nextDnsAt = millis() + dnsBackoff;
@@ -390,7 +417,7 @@ void MqttManager::serviceConnect()
   nextConnectAt = millis() + wait;
 }
 
-bool MqttManager::publish(const char *topic, const char *value, size_t length)
+bool MqttManager::publish(const char *topic, const char *value, size_t length, uint8_t publishQos)
 {
   if (mqttClient != NULL && mqttClient->connected() && topic != NULL && value != NULL)
   {
@@ -417,7 +444,7 @@ bool MqttManager::publish(const char *topic, const char *value, size_t length)
     }
     #endif
 
-    return mqttClient->publish(topic, qos, true, value, length) != 0;
+    return mqttClient->publish(topic, publishQos, true, value, length) != 0;
   }
 
   return false;
@@ -452,9 +479,16 @@ void MqttManager::onMqttDisconnect(AsyncMqttClientDisconnectReason reason)
   (void)reason;
   linkDown = true;
   hasConnectedIp = false;
+  stateBusy = false;                                        // TCP-соединения больше нет, указатели не удерживаются
   #ifdef GENERAL_DEBUG
   LOG.println(F("Отключено от MQTT брокера"));
   #endif
+}
+
+void MqttManager::onMqttPublish(uint16_t packetId)
+{
+  (void)packetId;
+  stateBusy = false;                                        // PUBACK: lwIP уже отпустил stateInFlight
 }
 
 void MqttManager::onMqttMessage(char* topic, char* payload, AsyncMqttClientMessageProperties properties, size_t len, size_t index, size_t total)
@@ -507,6 +541,43 @@ void MqttManager::onMqttMessage(char* topic, char* payload, AsyncMqttClientMessa
   #endif
 }
 
+void MqttManager::enqueueState(const char* text)
+{
+  if (text == NULL || text[0] == '\0')
+  {
+    return;
+  }
+  if (stateQCount >= 2)
+  {
+    uint8_t newest = (uint8_t)((stateQHead + stateQCount - 1) % 2);
+    strncpy(stateQueued[newest], text, MAX_UDP_BUFFER_SIZE - 1);
+    stateQueued[newest][MAX_UDP_BUFFER_SIZE - 1] = '\0';
+    return;
+  }
+  uint8_t idx = (uint8_t)((stateQHead + stateQCount) % 2);
+  strncpy(stateQueued[idx], text, MAX_UDP_BUFFER_SIZE - 1);
+  stateQueued[idx][MAX_UDP_BUFFER_SIZE - 1] = '\0';
+  stateQCount++;
+}
+
+void MqttManager::flushState()
+{
+  if (stateBusy || stateQCount == 0 || mqttClient == NULL || !mqttClient->connected() || topicOutput == NULL)
+  {
+    return;
+  }
+  strncpy(stateInFlight, stateQueued[stateQHead], MAX_UDP_BUFFER_SIZE - 1);
+  stateInFlight[MAX_UDP_BUFFER_SIZE - 1] = '\0';
+  // QoS 1: onMqttPublish придёт после PUBACK, когда lwIP уже не ссылается на stateInFlight.
+  if (!publish(topicOutput, stateInFlight, strlen(stateInFlight), 1))
+  {
+    return;
+  }
+  stateQHead = (uint8_t)((stateQHead + 1) % 2);
+  stateQCount--;
+  stateBusy = true;
+}
+
 void MqttManager::publishState()
 {
   if (!enabled || mqttClient == NULL || !mqttClient->connected() || topicOutput == NULL)
@@ -527,24 +598,17 @@ void MqttManager::publishState()
     return;
   }
 
-  if (!publish(topicOutput, mqttBuffer))
-  {
-    return;
-  }
-
-  // ALMS/TMR/FAV тоже уходят в state. Следом публикуем CURR, чтобы retained-состояние
-  // для Home Assistant не зависало на ответе, который шаблон света игнорирует.
+  // Копируем до очистки mqttBuffer: publish() не копирует байты, их держит lwIP до TCP ACK.
+  enqueueState(mqttBuffer);
   bool isCurr = strncmp_P(mqttBuffer, PSTR("CURR"), 4) == 0;
   mqttBuffer[0] = '\0';
   if (!isCurr && sendCurrentDelegate != NULL)
   {
     sendCurrentDelegate(mqttBuffer);
-    if (mqttBuffer[0] != '\0' && !publish(topicOutput, mqttBuffer))
-    {
-      return;
-    }
+    enqueueState(mqttBuffer);
     mqttBuffer[0] = '\0';
   }
+  flushState();
 
   if (lampInputBuffer == NULL || lampInputBuffer[0] == '\0')
   {
@@ -669,7 +733,7 @@ void MqttManager::serviceOutbound()
   if (rediscover)
   {
     rediscover = false;
-    freeDiscovery();
+    // Буферы не освобождаем и не переписываем: прошлый publish может ещё лежать в TCP.
     discoveryStep = 0;
     needDiscovery = true;
   }
@@ -692,93 +756,111 @@ void MqttManager::serviceOutbound()
   }
   if (needOnline)
   {
+    // MqttOnline и topicAvailability не меняются за время сессии — указатели можно отдавать lwIP.
     if (topicAvailability == NULL || !publish(topicAvailability, MqttOnline))
     {
       return;                                               // TCP-буфер полон — следующий loop()
     }
     needOnline = false;
   }
-  while (needDiscovery)
+  if (needDiscovery)
   {
     if (!publishDiscoveryStep())
     {
-      return;                                               // TCP-буфер полон: продолжим со следующего loop(), без delay()
+      return;                                               // один discovery за проход; буфер слота не переиспользуется
     }
   }
   if (needToPublish)
   {
     publishState();
   }
+  else
+  {
+    flushState();
+  }
 }
 
 void MqttManager::freeDiscovery()
 {
-  if (discoveryBuf != NULL)
+  for (uint8_t i = 0; i < 3; i++)
   {
-    free(discoveryBuf);
-    discoveryBuf = NULL;
+    if (discoverySlots[i].payload != NULL)
+    {
+      free(discoverySlots[i].payload);
+      discoverySlots[i].payload = NULL;
+    }
+    discoverySlots[i].len = 0;
+    discoverySlots[i].topic[0] = '\0';
   }
-  discoveryLen = 0;
+  discoveryBuilt = false;
+  discoveryStep = 0;
 }
 
-bool MqttManager::prepareDiscovery(PGM_P payload)
+bool MqttManager::buildDiscoverySlots()
 {
-  size_t len = strlen_P(payload);
-  if (len == 0 || len > 2900 || clientId == NULL || strlen(clientId) < 16)
+  if (discoveryBuilt)
+  {
+    return true;
+  }
+  if (clientId == NULL || strlen(clientId) < 16)
   {
     return false;
   }
-  char* buf = (char*)malloc(len + 1);
-  if (buf == NULL)
-  {
-    return false;
-  }
-  memcpy_P(buf, payload, len + 1);
+
+  static const char fmtLight[] PROGMEM = "homeassistant/light/%s/config";
+  static const char fmtSpeed[] PROGMEM = "homeassistant/number/%s_speed/config";
+  static const char fmtScale[] PROGMEM = "homeassistant/number/%s_scale/config";
+  PGM_P fmts[3] = { fmtLight, fmtSpeed, fmtScale };
+  PGM_P payloads[3] = { HA_LIGHT_CONFIG, HA_SPEED_CONFIG, HA_SCALE_CONFIG };
   const char* hex = clientId + strlen_P(MqttClientIdPrefix);
-  for (char* p = buf; (p = strstr(p, "XXXXXXXX")) != NULL; p += 8)
+
+  for (uint8_t i = 0; i < 3; i++)
   {
-    memcpy(p, hex, 8);
+    snprintf_P(discoverySlots[i].topic, sizeof(discoverySlots[i].topic), fmts[i], clientId);
+    size_t len = strlen_P(payloads[i]);
+    if (len == 0 || len > 2900)
+    {
+      freeDiscovery();
+      return false;
+    }
+    char* buf = (char*)malloc(len + 1);
+    if (buf == NULL)
+    {
+      freeDiscovery();
+      return false;
+    }
+    memcpy_P(buf, payloads[i], len + 1);
+    for (char* p = buf; (p = strstr(p, "XXXXXXXX")) != NULL; p += 8)
+    {
+      memcpy(p, hex, 8);
+    }
+    discoverySlots[i].payload = buf;
+    discoverySlots[i].len = len;
   }
-  discoveryBuf = buf;
-  discoveryLen = len;
+  discoveryBuilt = true;
   return true;
 }
 
 bool MqttManager::publishDiscoveryStep()
 {
+  if (!needDiscovery)
+  {
+    return true;
+  }
+  if (!buildDiscoverySlots())
+  {
+    return false;
+  }
   if (discoveryStep >= 3)
   {
     needDiscovery = false;
     return true;
   }
-  if (discoveryBuf == NULL)
+  MqttDiscoverySlot& slot = discoverySlots[discoveryStep];
+  if (slot.payload == NULL || !publish(slot.topic, slot.payload, slot.len))
   {
-    PGM_P payload = HA_LIGHT_CONFIG;
-    if (discoveryStep == 0)
-    {
-      snprintf_P(discoveryTopic, sizeof(discoveryTopic), PSTR("homeassistant/light/%s/config"), clientId);
-      payload = HA_LIGHT_CONFIG;
-    }
-    else if (discoveryStep == 1)
-    {
-      snprintf_P(discoveryTopic, sizeof(discoveryTopic), PSTR("homeassistant/number/%s_speed/config"), clientId);
-      payload = HA_SPEED_CONFIG;
-    }
-    else
-    {
-      snprintf_P(discoveryTopic, sizeof(discoveryTopic), PSTR("homeassistant/number/%s_scale/config"), clientId);
-      payload = HA_SCALE_CONFIG;
-    }
-    if (!prepareDiscovery(payload))
-    {
-      return false;
-    }
+    return false;                                           // слот не трогаем: либо ещё не ушёл, либо его держит lwIP
   }
-  if (!publish(discoveryTopic, discoveryBuf, discoveryLen))
-  {
-    return false;                                           // буфер TCP ещё не освободился
-  }
-  freeDiscovery();
   discoveryStep++;
   if (discoveryStep >= 3)
   {

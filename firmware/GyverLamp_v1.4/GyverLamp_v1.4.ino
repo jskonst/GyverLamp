@@ -222,9 +222,13 @@ bool MqttManager::needDiscovery = false;
 bool MqttManager::rediscover = false;
 bool MqttManager::linkDown = false;
 uint8_t MqttManager::discoveryStep = 0;
-char* MqttManager::discoveryBuf = NULL;
-size_t MqttManager::discoveryLen = 0;
-char MqttManager::discoveryTopic[72] = {};
+bool MqttManager::discoveryBuilt = false;
+MqttDiscoverySlot MqttManager::discoverySlots[3] = {};
+char MqttManager::stateInFlight[MAX_UDP_BUFFER_SIZE] = {};
+char MqttManager::stateQueued[2][MAX_UDP_BUFFER_SIZE] = {};
+uint8_t MqttManager::stateQHead = 0;
+uint8_t MqttManager::stateQCount = 0;
+bool MqttManager::stateBusy = false;
 #endif
 
 WiFiManagerParameter* CaptivePortalManager::hostParam = NULL;
