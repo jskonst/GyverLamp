@@ -54,7 +54,7 @@ pio run -e nodemcuv2 -t upload
 <a id="chapter-ci"></a>
 ### Сборка в GitHub Actions и релизы
 
-На каждый push в любую ветку и на каждый pull request [workflow Firmware](.github/workflows/firmware.yml) запускает только `pio run -e nodemcuv2`. Другие окружения из `platformio.ini` не собираются. Готовый `.pio/build/nodemcuv2/firmware.bin` публикуется артефактом **GyverLamp-nodemcuv2** (файл `GyverLamp-nodemcuv2.bin`) — его скачивают со страницы запуска Actions. Это тот же образ, что и для прошивки по USB.
+На pull request, на push в `master` и на тег `v*` [workflow Firmware](.github/workflows/firmware.yml) запускает только `pio run -e nodemcuv2`. Ветка с открытым pull request собирается один раз, событием pull request. Другие окружения из `platformio.ini` не собираются. Готовый `.pio/build/nodemcuv2/firmware.bin` публикуется артефактом **GyverLamp-nodemcuv2** (файл `GyverLamp-nodemcuv2.bin`) — его скачивают со страницы запуска Actions. Это тот же образ, что и для прошивки по USB.
 
 Релиз — тег, имя которого начинается с `v` (например `v1.4.1`). Push тега снова собирает `nodemcuv2` и создаёт GitHub Release. Если релиз этого тега уже есть, workflow обновляет его и заменяет вложенный файл. Имя файла: `GyverLamp-<тег>-nodemcuv2.bin` (`v1.4.1` → `GyverLamp-v1.4.1-nodemcuv2.bin`).
 
