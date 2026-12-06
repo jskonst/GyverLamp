@@ -6,13 +6,22 @@ static bool startButtonHolding = false;                     // флаг: кно�
 
 void buttonTick()
 {
-  if (!buttonEnabled)                                       // события кнопки не обрабатываются, если она заблокирована
+  touch.tick();
+  uint8_t clickCount = touch.hasClicks() ? touch.getClicks() : 0U;
+
+  // восемь быстрых касаний — портал Wi-Fi/MQTT, даже если кнопка заблокирована приложением
+  if (clickCount == 8U)
   {
+    #if USE_MQTT
+    reopenConfigPortal();
+    #endif
     return;
   }
 
-  touch.tick();
-  uint8_t clickCount = touch.hasClicks() ? touch.getClicks() : 0U;
+  if (!buttonEnabled)                                       // остальные события кнопки не обрабатываются, если она заблокирована
+  {
+    return;
+  }
 
 
   // однократное нажатие

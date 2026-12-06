@@ -43,6 +43,7 @@ class NTPClient {
      * @param poolServerName
      */
     void setPoolServerName(const char* poolServerName);
+    void setPoolServerIP(IPAddress poolServerIP);
 
     /**
      * Starts the underlying UDP client with the default local port
@@ -68,6 +69,11 @@ class NTPClient {
      * @return true on success, false on failure
      */
     bool forceUpdate();
+
+    // Неблокирующий обмен: sendRequest() только шлёт пакет, pollResponse() читает
+    // уже пришедший ответ без delay(). 1 — время принято, 0 — пакета нет, -1 — мусор.
+    bool sendRequest();
+    int pollResponse();
 
     int getDay() const;
     int getHours() const;

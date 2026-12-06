@@ -192,9 +192,57 @@ char* MqttManager::lampInputBuffer = NULL;
 char* MqttManager::topicInput = NULL;
 char* MqttManager::topicOutput = NULL;
 bool MqttManager::needToPublish = false;
-char MqttManager::mqttBuffer[] = {};
+char MqttManager::mqttBuffer[MAX_UDP_BUFFER_SIZE] = {};
 uint32_t MqttManager::mqttLastConnectingAttempt = 0;
 SendCurrentDelegate MqttManager::sendCurrentDelegate = NULL;
+uint16_t MqttManager::mqttPort = 1883U;
+char* MqttManager::topicAvailability = NULL;
+bool MqttManager::enabled = false;
+bool MqttManager::hostIsNumeric = false;
+bool MqttManager::hostIsMdns = false;
+IPAddress MqttManager::numericIp;
+IPAddress MqttManager::lastGoodIp;
+bool MqttManager::hasLastGoodIp = false;
+IPAddress MqttManager::connectedIp;
+bool MqttManager::hasConnectedIp = false;
+uint32_t MqttManager::nextConnectAt = 0;
+uint32_t MqttManager::connectBackoff = 2000UL;
+uint32_t MqttManager::nextDnsAt = 0;
+uint32_t MqttManager::dnsBackoff = 2000UL;
+uint32_t MqttManager::dnsStarted = 0;
+bool MqttManager::dnsWaiting = false;
+WiFiUDP MqttManager::dnsUdp;
+bool MqttManager::dnsUdpOpen = false;
+uint16_t MqttManager::dnsQueryId = 0;
+uint8_t MqttManager::dnsServerIndex = 0;
+bool MqttManager::needSubCmnd = false;
+bool MqttManager::needSubHa = false;
+bool MqttManager::needOnline = false;
+bool MqttManager::needDiscovery = false;
+bool MqttManager::rediscover = false;
+bool MqttManager::linkDown = false;
+uint8_t MqttManager::discoveryStep = 0;
+bool MqttManager::discoveryBuilt = false;
+MqttDiscoverySlot MqttManager::discoverySlots[3] = {};
+char MqttManager::stateInFlight[MAX_UDP_BUFFER_SIZE] = {};
+char MqttManager::stateQueued[2][MAX_UDP_BUFFER_SIZE] = {};
+uint8_t MqttManager::stateQHead = 0;
+uint8_t MqttManager::stateQCount = 0;
+bool MqttManager::stateBusy = false;
+uint32_t MqttManager::stateBusySince = 0;
+bool MqttManager::mqttConnecting = false;
+uint32_t MqttManager::connectStartedAt = 0;
+#endif
+
+WiFiManagerParameter* CaptivePortalManager::hostParam = NULL;
+WiFiManagerParameter* CaptivePortalManager::portParam = NULL;
+WiFiManagerParameter* CaptivePortalManager::userParam = NULL;
+WiFiManagerParameter* CaptivePortalManager::passParam = NULL;
+
+#if USE_MQTT
+void startMqttHttp();
+void handleMqttHttp();
+void reopenConfigPortal();
 #endif
 
 // --- ИНИЦИАЛИЗАЦИЯ ПЕРЕМЕННЫХ -------
@@ -312,6 +360,7 @@ void setup()
   wifiManager.setDebugOutput(WIFIMAN_DEBUG);                // вывод отладочных сообщений
   // wifiManager.setMinimumSignalQuality();                 // установка минимально приемлемого уровня сигнала WiFi сетей (8% по умолчанию)
   CaptivePortalManager *captivePortalManager = new CaptivePortalManager(&wifiManager);
+  (void)captivePortalManager;
   if (espMode == 0U)                                        // режим WiFi точки доступа
   {
     // wifiManager.setConfigPortalBlocking(false);
@@ -361,10 +410,9 @@ void setup()
 
     wifiManager.setConnectTimeout(ESP_CONN_TIMEOUT);        // установка времени ожидания подключения к WiFi сети, затем старт WiFi точки доступа
     wifiManager.setConfigPortalTimeout(ESP_CONF_TIMEOUT);   // установка времени работы WiFi точки доступа, затем перезагрузка; отключить watchdog?
-    wifiManager.autoConnect(AP_NAME, AP_PASS);              // пытаемся подключиться к сохранённой ранее WiFi сети; в случае ошибки, будет развёрнута WiFi точка доступа с указанными AP_NAME и паролем на время ESP_CONN_TIMEOUT секунд; http://AP_STATIC_IP:ESP_HTTP_PORT (обычно http://192.168.0.1:80) - страница для ввода SSID и пароля от WiFi сети роутера
+    wifiManager.autoConnect(AP_NAME, AP_PASS);              // пытаемся подключиться к сохранённой ранее WiFi сети; в случае ошибки, будет развёрнута WiFi точка доступа с указанными AP_NAME и паролем на время ESP_CONN_TIMEOUT секунд; http://AP_STATIC_IP:ESP_HTTP_PORT (обычно http://192.168.4.1:80) - страница для ввода SSID и пароля от WiFi сети роутера и параметров MQTT
 
-    delete captivePortalManager;
-    captivePortalManager = NULL;
+    // captivePortalManager не удаляем: его поля MQTT нужны, чтобы открыть портал повторно (8 касаний)
 
     if (WiFi.status() != WL_CONNECTED)                      // подключение к WiFi не установлено
     {
@@ -407,6 +455,7 @@ void setup()
 
     LOG.print(F("IP адрес: "));
     LOG.println(WiFi.localIP());
+    WiFi.setSleepMode(WIFI_NONE_SLEEP);                     // питание от сети; модемный сон раздувает задержку Wi-Fi
   }
   ESP.wdtFeed();
 
@@ -421,12 +470,21 @@ void setup()
   #endif
 
 
-  // MQTT
+  // MQTT — хост/порт/логин/пароль только из EEPROM (портал или страница /). Пустой хост = клиент не создаётся.
   #if (USE_MQTT)
   if (espMode == 1U)
   {
-    mqttClient = new AsyncMqttClient();
-    MqttManager::setupMqtt(mqttClient, inputBuffer, &sendCurrent);    // создание экземпляров объектов для работы с MQTT, их инициализация и подключение к MQTT брокеру
+    MqttCredentials mqttCfg;
+    EepromManager::LoadMqtt(&mqttCfg);
+    if (mqttCfg.host[0] != '\0')
+    {
+      mqttClient = new AsyncMqttClient();
+      MqttManager::setupMqtt(mqttClient, inputBuffer, &sendCurrent, mqttCfg.host, mqttCfg.port, mqttCfg.user, mqttCfg.pass);
+    }
+    if (WiFi.status() == WL_CONNECTED)
+    {
+      startMqttHttp();
+    }
   }
   ESP.wdtFeed();
   #endif
@@ -478,24 +536,25 @@ void loop()
     FastLED.setBrightness(modes[currentMode].Brightness);
     FastLED.clear();
     delay(1);
+    #if USE_MQTT
+    if (MqttManager::enabled)
+    {
+      MqttManager::needToPublish = true;                    // смена эффекта в «избранном» должна попасть в HA
+    }
+    #endif
   }
 
   #if USE_MQTT
-  if (espMode == 1U && mqttClient && WiFi.isConnected() && !mqttClient->connected())
+  if (MqttManager::enabled && mqttClient != NULL)
   {
-    MqttManager::mqttConnect();                             // библиотека не умеет восстанавливать соединение в случае потери подключения к MQTT брокеру, нужно управлять этим явно
-    MqttManager::needToPublish = true;
-  }
-
-  if (MqttManager::needToPublish)
-  {
-    if (strlen(inputBuffer) > 0)                            // проверка входящего MQTT сообщения; если оно не пустое - выполнение команды из него и формирование MQTT ответа
+    if (MqttManager::needToPublish && inputBuffer[0] != '\0')
     {
       processInputBuffer(inputBuffer, MqttManager::mqttBuffer, true);
     }
-    
-    MqttManager::publishState();
+    MqttManager::mqttLoop();                                // DNS, реконнект и публикации — без delay() и не из MQTT-callback
   }
+
+  handleMqttHttp();
   #endif
 
   #if defined(GENERAL_DEBUG) && GENERAL_DEBUG_TELNET

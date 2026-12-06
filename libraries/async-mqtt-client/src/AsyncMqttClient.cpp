@@ -710,7 +710,14 @@ void AsyncMqttClient::connect() {
 }
 
 void AsyncMqttClient::disconnect(bool force) {
-  if (!_connected) return;
+  // Пока нет CONNACK, _connected ложен, но TCP pcb уже может быть в рукопожатии.
+  // Без close() повторный connect() не открывает сокет (_pcb != NULL) либо плодит второй.
+  if (!_connected) {
+    if (force) {
+      _client.close(true);
+    }
+    return;
+  }
 
   if (force) {
     _client.close(true);

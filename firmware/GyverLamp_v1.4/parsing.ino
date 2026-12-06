@@ -41,7 +41,83 @@ void parseUDP()
 }
 
 
+void processOneCommand(char *inputBuffer, char *outputBuffer, bool generateOutput);
+
+// Команды с аргументами через пробел нельзя резать на токены.
+static bool commandTakesArguments(const char *command)
+{
+  return !strncmp_P(command, PSTR("ALM_SET"), 7)
+      || !strncmp_P(command, PSTR("TMR_SET"), 7)
+      || !strncmp_P(command, PSTR("FAV_SET"), 7)
+      || !strncmp_P(command, PSTR("BTN"), 3);
+}
+
+// Простые команды (P_ON, BRI128, EFF7, …) выполняются слева направо.
+// "P_ON BRI128 EFF7" — это три команды, а не одна. ALM_SET/TMR_SET/FAV_SET/BTN
+// остаются одной командой вместе со своими аргументами.
 void processInputBuffer(char *inputBuffer, char *outputBuffer, bool generateOutput)
+{
+  if (inputBuffer == NULL || inputBuffer[0] == '\0')
+  {
+    return;
+  }
+
+  if (commandTakesArguments(inputBuffer) || strchr(inputBuffer, ' ') == NULL)
+  {
+    processOneCommand(inputBuffer, outputBuffer, generateOutput);
+    return;
+  }
+
+  char source[MAX_UDP_BUFFER_SIZE];
+  strncpy(source, inputBuffer, MAX_UDP_BUFFER_SIZE - 1);
+  source[MAX_UDP_BUFFER_SIZE - 1] = '\0';
+
+  char token[MAX_UDP_BUFFER_SIZE];
+  char *cursor = source;
+  while (*cursor != '\0')
+  {
+    while (*cursor == ' ')
+    {
+      cursor++;
+    }
+    if (*cursor == '\0')
+    {
+      break;
+    }
+
+    char *start = cursor;
+    while (*cursor != '\0' && *cursor != ' ')
+    {
+      cursor++;
+    }
+    uint8_t tokenLen = (uint8_t)(cursor - start);
+    if (tokenLen >= MAX_UDP_BUFFER_SIZE)
+    {
+      tokenLen = MAX_UDP_BUFFER_SIZE - 1;
+    }
+    memset(token, 0, sizeof(token));
+    memcpy(token, start, tokenLen);
+
+    if (commandTakesArguments(token))
+    {
+      size_t restLen = strlen(start);
+      if (restLen >= MAX_UDP_BUFFER_SIZE)
+      {
+        restLen = MAX_UDP_BUFFER_SIZE - 1;
+      }
+      memset(token, 0, sizeof(token));
+      memcpy(token, start, restLen);
+      processOneCommand(token, outputBuffer, generateOutput);
+      break;
+    }
+
+    processOneCommand(token, outputBuffer, generateOutput);
+  }
+
+  inputBuffer[0] = '\0';
+}
+
+void processOneCommand(char *inputBuffer, char *outputBuffer, bool generateOutput)
 {
     char buff[MAX_UDP_BUFFER_SIZE], *endToken = NULL;
 

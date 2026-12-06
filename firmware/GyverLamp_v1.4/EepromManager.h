@@ -55,14 +55,22 @@
  * 199       1        время до "рассвета" (dawnMode)
  * 200       1        текущий режим (currentMode)
  *
+ * 256       1        magic настроек MQTT (EEPROM_MQTT_MAGIC). Нет magic — MQTT выключен
+ * 257-258   2        порт MQTT, uint16 LE (0 хранится как 1883 при чтении)
+ * 259-322   64       хост брокера, строка с нулём на конце (пусто = MQTT выкл.)
+ * 323-355   33       пользователь MQTT
+ * 356-396   41       пароль MQTT
+ *
  * Не используются адреса:
  * 96-110    15       резерв, можно добавить ещё 5 эффектов
  * 142-194   53       если добавить ещё 5 эффектов, начальный адрес неиспользуемой памяти сдвинется с 142 на 147
+ * 201-255   55       резерв между прежней раскладкой и блоком MQTT
 */
 
 #include <EEPROM.h>
 #include "Types.h"
-#define EEPROM_TOTAL_BYTES_USED              (201U)         // общий размер используемой EEPROM памяти (сумма всех хранимых настроек + 1 байт)
+#define EEPROM_TOTAL_BYTES_USED              (201U)         // общий размер прежней раскладки (без блока MQTT)
+#define EEPROM_SIZE                          (512U)         // сколько байт отдаём EEPROM.begin (блок MQTT лежит с адреса 256)
 #define EEPROM_ALARM_START_ADDRESS           (0U)           // начальный адрес в EEPROM памяти для записи настроек будильников
 #define EEPROM_MODES_START_ADDRESS           (21U)          // начальный адрес в EEPROM памяти для записи настроек эффектов (яркость, скорость, масштаб)
 #define EEPROM_FAVORITES_START_ADDRESS       (111U)         // начальный адрес в EEPROM памяти для записи настроек режима избранных эффектов
@@ -79,6 +87,24 @@
 #define EEPROM_FIRST_RUN_MARK                (24U)          // счисло-метка, если ещё не записно в EEPROM_FIRST_RUN_ADDRESS, значит нужно проинициализировать EEPROM и записать все первоначальные настройки
 #define EEPROM_WRITE_DELAY                   (30000UL)      // отсрочка записи в EEPROM после последнего изменения хранимых настроек, позволяет уменьшить количество операций записи в EEPROM
 
+#define MQTT_HOST_LEN                        (63U)
+#define MQTT_USER_LEN                        (32U)
+#define MQTT_PASS_LEN                        (40U)
+#define EEPROM_MQTT_ADDRESS                  (256U)
+#define EEPROM_MQTT_MAGIC                    (0xA5)
+#define EEPROM_MQTT_PORT_ADDRESS             (EEPROM_MQTT_ADDRESS + 1U)
+#define EEPROM_MQTT_HOST_ADDRESS             (EEPROM_MQTT_ADDRESS + 3U)
+#define EEPROM_MQTT_USER_ADDRESS             (EEPROM_MQTT_HOST_ADDRESS + MQTT_HOST_LEN + 1U)
+#define EEPROM_MQTT_PASS_ADDRESS             (EEPROM_MQTT_USER_ADDRESS + MQTT_USER_LEN + 1U)
+
+struct MqttCredentials
+{
+  char host[MQTT_HOST_LEN + 1];
+  uint16_t port;
+  char user[MQTT_USER_LEN + 1];
+  char pass[MQTT_PASS_LEN + 1];
+};
+
 
 class EepromManager
 {
@@ -87,7 +113,7 @@ class EepromManager
       void (*readFavoritesSettings)(), void (*saveFavoritesSettings)())
     {
       // записываем в EEPROM начальное состояние настроек, если их там ещё нет
-      EEPROM.begin(EEPROM_TOTAL_BYTES_USED);
+      EEPROM.begin(EEPROM_SIZE);
       delay(50);
 
       if (EEPROM.read(EEPROM_FIRST_RUN_ADDRESS) != EEPROM_FIRST_RUN_MARK)
@@ -270,5 +296,109 @@ class EepromManager
       EEPROM.commit();      
     }
 
+    static void LoadMqtt(MqttCredentials* cfg)
+    {
+      memset(cfg, 0, sizeof(MqttCredentials));
+      cfg->port = 1883U;
+      if (EEPROM.read(EEPROM_MQTT_ADDRESS) != EEPROM_MQTT_MAGIC)
+      {
+        return;
+      }
+      cfg->port = ReadUint16(EEPROM_MQTT_PORT_ADDRESS);
+      if (cfg->port == 0)
+      {
+        cfg->port = 1883U;
+      }
+      ReadChars(EEPROM_MQTT_HOST_ADDRESS, cfg->host, sizeof(cfg->host));
+      ReadChars(EEPROM_MQTT_USER_ADDRESS, cfg->user, sizeof(cfg->user));
+      ReadChars(EEPROM_MQTT_PASS_ADDRESS, cfg->pass, sizeof(cfg->pass));
+      NormalizeMqtt(cfg);
+    }
+
+    static void SaveMqtt(MqttCredentials* cfg)
+    {
+      NormalizeMqtt(cfg);
+      EEPROM.write(EEPROM_MQTT_ADDRESS, EEPROM_MQTT_MAGIC);
+      WriteUint16Raw(EEPROM_MQTT_PORT_ADDRESS, cfg->port);
+      WriteChars(EEPROM_MQTT_HOST_ADDRESS, cfg->host, sizeof(cfg->host));
+      WriteChars(EEPROM_MQTT_USER_ADDRESS, cfg->user, sizeof(cfg->user));
+      WriteChars(EEPROM_MQTT_PASS_ADDRESS, cfg->pass, sizeof(cfg->pass));
+      EEPROM.commit();
+    }
+
+    static void NormalizeMqtt(MqttCredentials* cfg)
+    {
+      TrimAscii(cfg->host);
+      TrimAscii(cfg->user);
+      TrimAscii(cfg->pass);
+      if (cfg->port == 0)
+      {
+        cfg->port = 1883U;
+      }
+    }
+
   private:
+    static void TrimAscii(char* s)
+    {
+      if (s == NULL)
+      {
+        return;
+      }
+      char* start = s;
+      while (*start == ' ' || *start == '\t' || *start == '\r' || *start == '\n')
+      {
+        start++;
+      }
+      if (start != s)
+      {
+        memmove(s, start, strlen(start) + 1);
+      }
+      size_t n = strlen(s);
+      while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r' || s[n - 1] == '\n'))
+      {
+        s[--n] = '\0';
+      }
+    }
+
+    static void ReadChars(uint16_t address, char* dst, size_t length)
+    {
+      if (length == 0)
+      {
+        return;
+      }
+      for (size_t i = 0; i < length; i++)
+      {
+        dst[i] = (char)EEPROM.read(address + i);
+      }
+      dst[length - 1] = '\0';
+    }
+
+    static void WriteChars(uint16_t address, const char* src, size_t length)
+    {
+      for (size_t i = 0; i < length; i++)
+      {
+        char c = (src != NULL && i < length - 1) ? src[i] : '\0';
+        if (c == '\0' && src != NULL)
+        {
+          // добиваем хвост нулями, чтобы старый более длинный хост не всплыл
+          for (size_t j = i; j < length; j++)
+          {
+            EEPROM.write(address + j, 0);
+          }
+          return;
+        }
+        EEPROM.write(address + i, (uint8_t)c);
+        if (c == '\0')
+        {
+          return;
+        }
+      }
+    }
+
+    static void WriteUint16Raw(uint16_t address, uint16_t val)
+    {
+      uint8_t* p = (uint8_t*)&val;
+      EEPROM.write(address, *p);
+      EEPROM.write(address + 1, *(p + 1));
+    }
 };
