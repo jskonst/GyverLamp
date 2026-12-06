@@ -5,6 +5,7 @@
 * [Схемы подключения](#chapter-2)
 * [Материалы и компоненты](#chapter-3)
 * [Как скачать и прошить](#chapter-4)
+* [Сборка в CI и релизы](#chapter-ci)
 * [FAQ](#chapter-5)
 * [Полезная информация](#chapter-6)
 [![AlexGyver YouTube](http://alexgyver.ru/git_banner.jpg)](https://www.youtube.com/channel/UCgtAOyEQdAyjvm9ATCi_Aig?sub_confirmation=1)
@@ -44,11 +45,23 @@
 Нужен [PlatformIO](https://platformio.org/) (CLI или расширение). Образ один и тот же для плат на 4 МБ: NodeMCU v2/v3 и Wemos D1 mini.
 
 ```
-pio run
-pio run -t upload
+pio run -e nodemcuv2
+pio run -e nodemcuv2 -t upload
 ```
 
-`pio run -t upload` шьёт плату, которая сейчас на USB (скорость и порт берёт esptool). Лента — GPIO2 (D4), кнопка — GPIO4 (D2). Библиотеки берутся из каталога `libraries`, ядро — `espressif8266@2.2.0` (Arduino 2.5.x) со старым тулчейном `toolchain-xtensa@2.40802.200502`: на более новом gcc эта связка FastLED падает с internal compiler error.
+`pio run -e nodemcuv2 -t upload` шьёт плату, которая сейчас на USB (скорость и порт берёт esptool). Лента — GPIO2 (D4), кнопка — GPIO4 (D2). Библиотеки берутся из каталога `libraries`, ядро — `espressif8266@2.2.0` (Arduino 2.5.x) со старым тулчейном `toolchain-xtensa@2.40802.200502`: на более новом gcc эта связка FastLED падает с internal compiler error. Окружение в `platformio.ini` называется `nodemcuv2`; его и собирает CI.
+
+<a id="chapter-ci"></a>
+### Сборка в GitHub Actions и релизы
+
+На pull request, на push в `master` и на тег `v*` [workflow Firmware](.github/workflows/firmware.yml) запускает только `pio run -e nodemcuv2`. Ветка с открытым pull request собирается один раз, событием pull request. Другие окружения из `platformio.ini` не собираются. Готовый `.pio/build/nodemcuv2/firmware.bin` публикуется артефактом **GyverLamp-nodemcuv2** (файл `GyverLamp-nodemcuv2.bin`) — его скачивают со страницы запуска Actions. Это тот же образ, что и для прошивки по USB.
+
+Релиз — тег, имя которого начинается с `v` (например `v1.4.1`). Push тега снова собирает `nodemcuv2` и создаёт GitHub Release. Если релиз этого тега уже есть, workflow обновляет его и заменяет вложенный файл. Имя файла: `GyverLamp-<тег>-nodemcuv2.bin` (`v1.4.1` → `GyverLamp-v1.4.1-nodemcuv2.bin`).
+
+```
+git tag v1.4.1
+git push origin v1.4.1
+```
 
 ### Первое включение: Wi-Fi и MQTT
 1. Лампа поднимает точку доступа **LedLamp**, пароль **31415926** (если к роутеру ещё не подключалась).
