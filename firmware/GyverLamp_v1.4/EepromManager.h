@@ -61,10 +61,14 @@
  * 323-355   33       пользователь MQTT
  * 356-396   41       пароль MQTT
  *
+ * 397       1        magic пароля OTA (EEPROM_OTA_MAGIC). Нет magic — пароль не задан, OTA не слушает
+ * 398-438   41       пароль OTA, строка с нулём на конце (пусто = OTA выкл.). В исходниках пароля нет
+ *
  * Не используются адреса:
  * 96-110    15       резерв, можно добавить ещё 5 эффектов
  * 142-194   53       если добавить ещё 5 эффектов, начальный адрес неиспользуемой памяти сдвинется с 142 на 147
  * 201-255   55       резерв между прежней раскладкой и блоком MQTT
+ * 439-511   73       резерв после пароля OTA
 */
 
 #include <EEPROM.h>
@@ -96,6 +100,13 @@
 #define EEPROM_MQTT_HOST_ADDRESS             (EEPROM_MQTT_ADDRESS + 3U)
 #define EEPROM_MQTT_USER_ADDRESS             (EEPROM_MQTT_HOST_ADDRESS + MQTT_HOST_LEN + 1U)
 #define EEPROM_MQTT_PASS_ADDRESS             (EEPROM_MQTT_USER_ADDRESS + MQTT_USER_LEN + 1U)
+
+#define OTA_PASS_LEN                         (40U)
+#define EEPROM_OTA_ADDRESS                   (397U)         // сразу после пароля MQTT (256..396), старые адреса не сдвигаются
+#define EEPROM_OTA_MAGIC                     (0xA6)
+#define EEPROM_OTA_PASS_ADDRESS              (EEPROM_OTA_ADDRESS + 1U)
+
+static_assert(EEPROM_OTA_PASS_ADDRESS + OTA_PASS_LEN + 1 <= EEPROM_SIZE, "OTA password exceeds EEPROM");
 
 struct MqttCredentials
 {
@@ -335,6 +346,35 @@ class EepromManager
       {
         cfg->port = 1883U;
       }
+    }
+
+    static void LoadOtaPassword(char* dst, size_t length)
+    {
+      if (dst == NULL || length == 0)
+      {
+        return;
+      }
+      memset(dst, 0, length);
+      if (EEPROM.read(EEPROM_OTA_ADDRESS) != EEPROM_OTA_MAGIC)
+      {
+        return;
+      }
+      ReadChars(EEPROM_OTA_PASS_ADDRESS, dst, length);
+      TrimAscii(dst);
+    }
+
+    static void SaveOtaPassword(const char* src)
+    {
+      char buf[OTA_PASS_LEN + 1];
+      memset(buf, 0, sizeof(buf));
+      if (src != NULL)
+      {
+        strncpy(buf, src, OTA_PASS_LEN);
+        TrimAscii(buf);
+      }
+      EEPROM.write(EEPROM_OTA_ADDRESS, EEPROM_OTA_MAGIC);
+      WriteChars(EEPROM_OTA_PASS_ADDRESS, buf, sizeof(buf));
+      EEPROM.commit();
     }
 
   private:

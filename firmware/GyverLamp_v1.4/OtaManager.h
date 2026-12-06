@@ -1,230 +1,185 @@
 #pragma once
 /*
- * 11.07.2019
- * Класс, который отслеживает действия пользователя по запросу обновления прошивки по воздуху и выполняет эту прошивку.
- * Запрос на обновление - это вызов метода RequestOtaUpdate(), его нужно поместить, например, в обработчик нажатия кнопки, приёма UDP пакета и т.д.
- * Для обновления пользователь должен ДВАЖДЫ запросить обновление в течение заданного промежутка времени (CONFIRMATION_TIMEOUT) во избежание случайного перехода в режим обновления.
- * Режим обновления - это прослушивание специального порта (ESP_OTA_PORT) в ожидании команды обновления прошивки по воздуху (по сети).
- * Режим обновления работает параллельно с основным режимом функционирования, только при ESP_MODE == 1 (WiFi клиент), т.к. требует доступа к ESP по локальной сети и при подключенной кнопке (в данном сетапе, т.к. он вызывается кнопкой).
- * Режим обновления активен в течение заданного промежутка времени (ESP_CONF_TIMEOUT). Потом ESP автоматически перезагружается.
- * Обновление производится из Arduino IDE: меню Инструменты - Порт - <Выбрать обнаруженный СЕТЕВОЙ COM порт из списка> (если он не обнаружен, значит что-то настроено неправильно), затем обычная команда "Загрузка" для прошивки.
- * Для включения опции обновления по воздуху в основном файле должен быть определён идентификатор OTA "#define OTA" и режим "#define ESP_MODE (1U)" (а также в данном проекте должна быть подключена кнопка).
-*/
+ * Прошивка по Wi-Fi (ArduinoOTA) в обычном режиме STA.
+ * Слушает всё время, пока лампа клиент роутера и в EEPROM есть пароль.
+ * Пароль вводится в портале WiFiManager (рядом с MQTT) и на странице http://<ip>/,
+ * в исходниках его нет. Пустой пароль — порт не открывается.
+ * Имя в сети: LedLamp-<chipid>, chipid — 8 шестнадцатеричных символов ESP.getChipId().
+ *
+ * Отдельный «режим OTA» с кнопки не используется: он сам гас через несколько минут
+ * и перезагружал лампу, а включить его из Home Assistant нельзя, если как раз MQTT
+ * и сломан. Лампа от сети и почти всегда в STA, пароль закрывает порт 8266.
+ * На время заливки эффекты и MQTT останавливаются, на матрице полоска прогресса,
+ * сторожевой таймер кормится из цикла и из onProgress.
+ */
 
 #ifdef OTA
 
 #include <ArduinoOTA.h>
-#include <ESP8266mDNS.h>
+#include <FastLED.h>
+#include "Constants.h"
+#include "EepromManager.h"
 
-#define CONFIRMATION_TIMEOUT  (30U)                         // время в сеундах, в течение которого нужно дважды подтвердить старт обновлениЯ по воздуху (иначе сброс в None)
+extern CRGB leds[];
+extern bool loadingFlag;
 
-enum OtaPhase                                               // определение стадий процесса обновления по воздуху: нет, получено первое подтверждение, получено второе подтверждение, получено второе подтверждение - в процессе, обновление окончено
-{
-  None = 0,
-  GotFirstConfirm,
-  GotSecondConfirm,
-  InProgress,
-  Done
-};
-
+#if USE_MQTT
+void mqttSuspendForOta();
+void mqttResumeAfterOta();
+#endif
 
 class OtaManager
 {
   public:
-    static OtaPhase OtaFlag;
-
-    OtaManager(ShowWarningDelegate showWarningDelegate)
+    bool begin(const char* password)
     {
-      this->showWarningDelegate = showWarningDelegate;
-    }
-
-    bool RequestOtaUpdate()                                 // пользователь однократно запросил обновление по воздуху; возвращает true, когда переходит в режим обновления - startOtaUpdate()
-    {
-      if (espMode != 1U)
+      listening = false;
+      updating = false;
+      if (espMode != 1U || WiFi.status() != WL_CONNECTED)
       {
-        #ifdef GENERAL_DEBUG
-        LOG.print(F("Запрос обновления по воздуху поддерживается только в режиме ESP_MODE = 1\n"));
-        #endif
-
         return false;
       }
-
-      if (OtaFlag == OtaPhase::None)
+      if (password == NULL || password[0] == '\0')
       {
-        OtaFlag = OtaPhase::GotFirstConfirm;
-        momentOfFirstConfirmation = millis();
-
-        #ifdef GENERAL_DEBUG
-        LOG.print(F("Получено первое подтверждение обновления по воздуху\nОжидание второго подтверждения\n"));
-        #endif
-
-        return false;
+        return false;                                       // без пароля порт не открываем
       }
 
-      if (OtaFlag == OtaPhase::GotFirstConfirm)
-      {
-        OtaFlag = OtaPhase::GotSecondConfirm;
-        momentOfOtaStart = millis();
+      strncpy(passwordStore, password, OTA_PASS_LEN);
+      passwordStore[OTA_PASS_LEN] = '\0';
+      snprintf_P(hostname, sizeof(hostname), PSTR("LedLamp-%08X"), ESP.getChipId());
 
-        #ifdef GENERAL_DEBUG
-        LOG.print(F("Получено второе подтверждение обновления по воздуху\nСтарт режима обновления\n"));
-        #endif
-
-        showWarningDelegate(CRGB::Yellow, 2000U, 500U);     // мигание жёлтым цветом 2 секунды (2 раза) - готовность к прошивке
-        startOtaUpdate();
-        return true;
-      }
-
-      return false;
-    }
-
-    void HandleOtaUpdate()
-    {
-      if (OtaFlag == OtaPhase::GotFirstConfirm &&
-          millis() - momentOfFirstConfirmation >= CONFIRMATION_TIMEOUT * 1000)
-      {
-        OtaFlag = OtaPhase::None;
-        momentOfFirstConfirmation = 0;
-
-        #ifdef GENERAL_DEBUG
-        LOG.print(F("Таймаут ожидания второго подтверждения превышен\nСброс флага в исходное состояние\n"));
-        #endif
-
-        return;
-      }
-
-      if ((OtaFlag == OtaPhase::GotSecondConfirm || OtaFlag == OtaPhase::InProgress) &&
-          millis() - momentOfOtaStart >= ESP_CONF_TIMEOUT * 1000)
-      {
-        OtaFlag = OtaPhase::None;
-        momentOfOtaStart = 0;
-
-        #ifdef GENERAL_DEBUG
-        LOG.print(F("Таймаут ожидания прошивки по воздуху превышен\nСброс флага в исходное состояние\nПерезагрузка\n"));
-        delay(500);
-        #endif
-
-        showWarningDelegate(CRGB::Red, 2000U, 500U);        // мигание красным цветом 2 секунды (2 раза) - ожидание прошивки по воздуху прекращено, перезагрузка
-
-        ESP.restart();
-        return;
-      }
-
-      if (OtaFlag == OtaPhase::InProgress)
-      {
-        ArduinoOTA.handle();
-      }
-    }
-
-  private:
-    uint64_t momentOfFirstConfirmation = 0;                 // момент времени, когда получено первое подтверждение и с которого начинается отсчёт ожидания второго подтверждения
-    uint64_t momentOfOtaStart = 0;                          // момент времени, когда развёрнута WiFi точка доступа для обновления по воздуху
-    ShowWarningDelegate showWarningDelegate;
-
-    void startOtaUpdate()
-    {
-      char espHostName[65];
-      sprintf_P(espHostName, PSTR("%s-%u"), AP_NAME, ESP.getChipId());
+      ArduinoOTA.setHostname(hostname);
       ArduinoOTA.setPort(ESP_OTA_PORT);
-      ArduinoOTA.setHostname(espHostName);
-      ArduinoOTA.setPassword(AP_PASS);
+      ArduinoOTA.setPassword(passwordStore);
+      ArduinoOTA.setRebootOnSuccess(true);
 
       ArduinoOTA.onStart([this]()
       {
-        OtaFlag = OtaPhase::InProgress;
-        char type[16];
-        if (ArduinoOTA.getCommand() == U_FLASH)
-        {
-          strcpy_P(type, PSTR("sketch"));
-        }
-        else // U_SPIFFS
-        {
-          strcpy_P(type, PSTR("filesystem"));
-        }
+        updating = true;
+        progressLit = 0xFFFF;
+        ESP.wdtFeed();
 
-        // NOTE: if updating SPIFFS this would be the place to unmount SPIFFS using SPIFFS.end()
+        #if USE_MQTT
+        mqttSuspendForOta();                                // не публиковать и не переподключаться поверх заливки
+        #endif
+
+        #if defined(MOSFET_PIN) && defined(MOSFET_LEVEL)
+        digitalWrite(MOSFET_PIN, MOSFET_LEVEL);
+        #endif
+
+        FastLED.setBrightness(40);
+        fill_solid(leds, NUM_LEDS, CRGB::Black);
+        FastLED.show();
+        ESP.wdtFeed();
 
         #ifdef GENERAL_DEBUG
-        LOG.printf_P(PSTR("Start updating %s\n"), type);
+        LOG.println(F("Старт обновления по воздуху"));
         #endif
+      });
+
+      ArduinoOTA.onProgress([this](unsigned int progress, unsigned int total)
+      {
+        showProgress(progress, total);
       });
 
       ArduinoOTA.onEnd([this]()
       {
-        OtaFlag = OtaPhase::Done;
-        momentOfFirstConfirmation = 0;
-        momentOfOtaStart = 0;
-
+        showProgress(1, 1);
+        ESP.wdtFeed();
         #ifdef GENERAL_DEBUG
-        LOG.print(F("Обновление по воздуху выполнено\nПерезапуск"));
-        delay(500);
-        #endif
-      });
-
-      ArduinoOTA.onProgress([](unsigned int progress, unsigned int total)
-      {
-        #ifdef GENERAL_DEBUG
-        LOG.printf_P(PSTR("Ход выполнения: %u%%\r"), (progress / (total / 100)));
+        LOG.println(F("Обновление по воздуху записано, перезапуск"));
         #endif
       });
 
       ArduinoOTA.onError([this](ota_error_t error)
       {
-        OtaFlag = OtaPhase::None;
-        momentOfFirstConfirmation = 0;
-        momentOfOtaStart = 0;
+        (void)error;
+        updating = false;
+        progressLit = 0xFFFF;
+        ESP.wdtFeed();
 
-        #ifdef GENERAL_DEBUG
-        LOG.printf_P(PSTR("Обновление по воздуху завершилось ошибкой [%u]: "), error);
+        #if USE_MQTT
+        mqttResumeAfterOta();
         #endif
 
-        if (error == OTA_AUTH_ERROR)
-        {
-          #ifdef GENERAL_DEBUG
-          LOG.println(F("Auth Failed"));
-          #endif
-        }
-        else if (error == OTA_BEGIN_ERROR)
-        {
-          #ifdef GENERAL_DEBUG
-          LOG.println(F("Begin Failed"));
-          #endif
-        }
-        else if (error == OTA_CONNECT_ERROR)
-        {
-          #ifdef GENERAL_DEBUG
-          LOG.println(F("Connect Failed"));
-          #endif
-        }
-        else if (error == OTA_RECEIVE_ERROR)
-        {
-          #ifdef GENERAL_DEBUG
-          LOG.println(F("Receive Failed"));
-          #endif
-        }
-        else if (error == OTA_END_ERROR)
-        {
-          #ifdef GENERAL_DEBUG
-          LOG.println(F("End Failed"));
-          #endif
-        }
+        FastLED.setBrightness(30);
+        fill_solid(leds, NUM_LEDS, CRGB::Red);
+        FastLED.show();
+        loadingFlag = true;                                  // следующий кадр — снова обычный эффект
+        ESP.wdtFeed();
 
         #ifdef GENERAL_DEBUG
-        LOG.print(F("Сброс флага в исходное состояние\nПереход в режим ожидания запроса прошивки по воздуху\n"));
+        LOG.printf_P(PSTR("Ошибка OTA: %u\n"), (uint8_t)error);
         #endif
       });
 
-      ArduinoOTA.setRebootOnSuccess(true);
       ArduinoOTA.begin();
-      OtaFlag = OtaPhase::InProgress;
+      listening = true;
 
       #ifdef GENERAL_DEBUG
-      LOG.printf_P(PSTR("Для обновления в Arduino IDE выберите пункт меню Инструменты - Порт - '%s at "), espHostName);
+      LOG.print(F("OTA слушает "));
+      LOG.print(hostname);
+      LOG.print(F(" "));
       LOG.print(WiFi.localIP());
-      LOG.println(F("'"));
-      LOG.printf_P(PSTR("Затем нажмите кнопку 'Загрузка' в течение %u секунд и по запросу введите пароль '%s'\n"), ESP_CONF_TIMEOUT, AP_PASS);
-      LOG.println(F("Устройство с Arduino IDE должно быть в одной локальной сети с модулем ESP!"));
+      LOG.printf_P(PSTR(":%u\n"), ESP_OTA_PORT);
       #endif
+
+      return true;
+    }
+
+    void HandleOtaUpdate()
+    {
+      if (!listening)
+      {
+        return;
+      }
+      ArduinoOTA.handle();
+      ESP.wdtFeed();
+    }
+
+    bool IsUpdating() const
+    {
+      return updating;
+    }
+
+    // Раньше два запроса за 30 с открывали окно прошивки и по таймауту перезагружали модуль.
+    // Теперь OTA уже слушает: команда и четвёртое нажатие лампу не переключают.
+    bool RequestOtaUpdate()
+    {
+      return false;
+    }
+
+  private:
+    bool listening = false;
+    bool updating = false;
+    uint16_t progressLit = 0xFFFF;
+    char hostname[24] = {};
+    char passwordStore[OTA_PASS_LEN + 1] = {};
+
+    void showProgress(unsigned int progress, unsigned int total)
+    {
+      ESP.wdtFeed();
+      if (total == 0)
+      {
+        return;
+      }
+      uint32_t lit = ((uint32_t)progress * NUM_LEDS) / total;
+      if (lit > NUM_LEDS)
+      {
+        lit = NUM_LEDS;
+      }
+      if ((uint16_t)lit == progressLit)
+      {
+        return;                                             // не перерисовывать матрицу на каждом пакете
+      }
+      progressLit = (uint16_t)lit;
+      FastLED.setBrightness(40);
+      for (uint16_t i = 0; i < NUM_LEDS; i++)
+      {
+        leds[i] = (i < progressLit) ? CRGB::Blue : CRGB::Black;
+      }
+      FastLED.show();
+      ESP.wdtFeed();
     }
 };
 

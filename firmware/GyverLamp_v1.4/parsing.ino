@@ -355,15 +355,10 @@ void processOneCommand(char *inputBuffer, char *outputBuffer, bool generateOutpu
 
     else if (!strncmp_P(inputBuffer, PSTR("OTA"), 3))
     {
+      // Команда приложения остаётся в протоколе. Прошивка по Wi-Fi уже слушает
+      // в режиме STA, поэтому эффект, питание и матрицу здесь не трогаем.
       #ifdef OTA
       otaManager.RequestOtaUpdate();
-      delay(50);
-      otaManager.RequestOtaUpdate();
-      currentMode = EFF_MATRIX;                             // принудительное включение режима "Матрица" для индикации перехода в режим обновления по воздуху
-      FastLED.clear();
-      delay(1);
-      ONflag = true;
-      changePower();
       #endif
     }
 

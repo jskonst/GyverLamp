@@ -2,6 +2,13 @@ uint32_t effTimer;
 
 void effectsTick()
 {
+  #ifdef OTA
+  if (otaManager.IsUpdating())
+  {
+    return;
+  }
+  #endif
+
   if (!dawnFlag)
   {
     if (ONflag && (millis() - effTimer >= ((currentMode < 5 || currentMode > 13) ? modes[currentMode].Speed : 50)))

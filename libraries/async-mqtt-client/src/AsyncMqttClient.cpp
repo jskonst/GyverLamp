@@ -693,6 +693,9 @@ bool AsyncMqttClient::connected() const {
 
 void AsyncMqttClient::connect() {
   if (_connected) return;
+  // Один connect в полёте. Повтор, пока pcb в SYN_SENT/SYN_RCVD или TCP уже поднят,
+  // снова звал бы tcp_connect и мог оставить второй SYN.
+  if (_client.connecting() || _client.connected()) return;
 
 #if ASYNC_TCP_SSL_ENABLED
   if (_useIp) {
@@ -710,8 +713,9 @@ void AsyncMqttClient::connect() {
 }
 
 void AsyncMqttClient::disconnect(bool force) {
-  // Пока нет CONNACK, _connected ложен, но TCP pcb уже может быть в рукопожатии.
-  // Без close() повторный connect() не открывает сокет (_pcb != NULL) либо плодит второй.
+  // Пока нет CONNACK, _connected ложен, но TCP pcb уже может быть в SYN_SENT.
+  // close(true) в этом состоянии снимает pcb через tcp_abort(), иначе SYN остаётся
+  // в ретрансмитте и следующий connect() шлёт второй.
   if (!_connected) {
     if (force) {
       _client.close(true);

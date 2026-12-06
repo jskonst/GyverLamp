@@ -12,6 +12,7 @@ class CaptivePortalManager
     static WiFiManagerParameter* portParam;
     static WiFiManagerParameter* userParam;
     static WiFiManagerParameter* passParam;
+    static WiFiManagerParameter* otaParam;
 
     CaptivePortalManager(WiFiManager *wifiManager);
     ~CaptivePortalManager();
@@ -37,7 +38,9 @@ CaptivePortalManager::CaptivePortalManager(WiFiManager *wifiManager)
   MqttCredentials cfg;
   EepromManager::LoadMqtt(&cfg);
   char portBuf[8];
+  char otaPass[OTA_PASS_LEN + 1];
   snprintf_P(portBuf, sizeof(portBuf), PSTR("%u"), cfg.port);
+  EepromManager::LoadOtaPassword(otaPass, sizeof(otaPass));
 
   if (hostParam == NULL)
   {
@@ -51,6 +54,10 @@ CaptivePortalManager::CaptivePortalManager(WiFiManager *wifiManager)
     wifiManager->addParameter(portParam);
     wifiManager->addParameter(userParam);
     wifiManager->addParameter(passParam);
+    wifiManager->addParameter(new WiFiManagerParameter(
+      "<br/><b>OTA</b> (пароль прошивки по Wi-Fi; пусто — OTA не слушает; в прошивке пароля нет)<br/>"));
+    otaParam = new WiFiManagerParameter("ota_pass", "Пароль OTA", otaPass, OTA_PASS_LEN, "type='password'");
+    wifiManager->addParameter(otaParam);
   }
   else
   {
@@ -96,11 +103,14 @@ void CaptivePortalManager::refreshFromEeprom()
   MqttCredentials cfg;
   EepromManager::LoadMqtt(&cfg);
   char portBuf[8];
+  char otaPass[OTA_PASS_LEN + 1];
   snprintf_P(portBuf, sizeof(portBuf), PSTR("%u"), cfg.port);
+  EepromManager::LoadOtaPassword(otaPass, sizeof(otaPass));
   setParam(hostParam, cfg.host);
   setParam(portParam, portBuf);
   setParam(userParam, cfg.user);
   setParam(passParam, cfg.pass);
+  setParam(otaParam, otaPass);
 }
 
 void CaptivePortalManager::saveFromPortal()
@@ -121,4 +131,8 @@ void CaptivePortalManager::saveFromPortal()
   }
   cfg.port = (uint16_t)port;
   EepromManager::SaveMqtt(&cfg);
+  if (otaParam != NULL)
+  {
+    EepromManager::SaveOtaPassword(otaParam->getValue());
+  }
 }

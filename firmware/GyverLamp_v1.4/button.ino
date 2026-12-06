@@ -93,17 +93,12 @@ void buttonTick()
 
 
   // четырёхкратное нажатие
+  // OTA в режиме STA слушает само, если в портале задан пароль. Серия нажатий
+  // больше не открывает окно прошивки и не перезагружает лампу по таймауту.
   if (clickCount == 4U)
   {
     #ifdef OTA
-    if (otaManager.RequestOtaUpdate())
-    {
-      ONflag = true;
-      currentMode = EFF_MATRIX;                             // принудительное включение режима "Матрица" для индикации перехода в режим обновления по воздуху
-      FastLED.clear();
-      delay(1);
-      changePower();
-    }
+    otaManager.RequestOtaUpdate();
     #endif
   }
 

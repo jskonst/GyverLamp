@@ -177,8 +177,7 @@ GButton touch(BTN_PIN, LOW_PULL, NORM_OPEN);
 #endif
 
 #ifdef OTA
-OtaManager otaManager(&showWarning);
-OtaPhase OtaManager::OtaFlag = OtaPhase::None;
+OtaManager otaManager;
 #endif
 
 #if USE_MQTT
@@ -224,12 +223,14 @@ bool MqttManager::linkDown = false;
 uint8_t MqttManager::discoveryStep = 0;
 bool MqttManager::discoveryBuilt = false;
 MqttDiscoverySlot MqttManager::discoverySlots[3] = {};
-char MqttManager::stateInFlight[MAX_UDP_BUFFER_SIZE] = {};
+MqttStateSlot MqttManager::stateSlots[2] = {};
 char MqttManager::stateQueued[2][MAX_UDP_BUFFER_SIZE] = {};
 uint8_t MqttManager::stateQHead = 0;
 uint8_t MqttManager::stateQCount = 0;
 bool MqttManager::stateBusy = false;
+int8_t MqttManager::stateBusySlot = -1;
 uint32_t MqttManager::stateBusySince = 0;
+bool MqttManager::suspended = false;
 bool MqttManager::mqttConnecting = false;
 uint32_t MqttManager::connectStartedAt = 0;
 #endif
@@ -238,6 +239,7 @@ WiFiManagerParameter* CaptivePortalManager::hostParam = NULL;
 WiFiManagerParameter* CaptivePortalManager::portParam = NULL;
 WiFiManagerParameter* CaptivePortalManager::userParam = NULL;
 WiFiManagerParameter* CaptivePortalManager::passParam = NULL;
+WiFiManagerParameter* CaptivePortalManager::otaParam = NULL;
 
 #if USE_MQTT
 void startMqttHttp();
@@ -489,6 +491,17 @@ void setup()
   ESP.wdtFeed();
   #endif
 
+  // OTA слушает всё время в STA, если в EEPROM есть пароль (портал или страница /).
+  #ifdef OTA
+  if (espMode == 1U && WiFi.status() == WL_CONNECTED)
+  {
+    char otaPassword[OTA_PASS_LEN + 1];
+    EepromManager::LoadOtaPassword(otaPassword, sizeof(otaPassword));
+    otaManager.begin(otaPassword);
+  }
+  ESP.wdtFeed();
+  #endif
+
 
   // ОСТАЛЬНОЕ
   memset(matrixValue, 0, sizeof(matrixValue));
@@ -500,6 +513,16 @@ void setup()
 
 void loop()
 {
+  #ifdef OTA
+  otaManager.HandleOtaUpdate();
+  if (otaManager.IsUpdating())
+  {
+    yield();
+    ESP.wdtFeed();                                        // заливка не должна голодать и не должна сбрасывать сторожа
+    return;                                               // эффекты, UDP и MQTT на время прошивки молчат
+  }
+  #endif
+
   parseUDP();
   effectsTick();
 
@@ -515,10 +538,6 @@ void loop()
   {
     buttonTick();
   }
-  #endif
-
-  #ifdef OTA
-  otaManager.HandleOtaUpdate();                             // ожидание и обработка команды на обновление прошивки по воздуху
   #endif
 
   TimerManager::HandleTimer(&ONflag, &settChanged,          // обработка событий таймера отключения лампы
