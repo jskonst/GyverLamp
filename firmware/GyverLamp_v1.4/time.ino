@@ -1,18 +1,23 @@
 #ifdef USE_NTP
 
-#define RESOLVE_INTERVAL      (5UL * 60UL * 1000UL)                       // интервал проверки подключения к интеренету в миллисекундах (5 минут)
-                                                                          // при старте ESP пытается получить точное время от сервера времени в интрнете
-                                                                          // эта попытка длится RESOLVE_TIMEOUT
-                                                                          // если при этом отсутствует подключение к интернету (но есть WiFi подключение),
-                                                                          // модуль будет подвисать на RESOLVE_TIMEOUT каждое срабатывание таймера, т.е., 3 секунды
-                                                                          // чтобы избежать этого, будем пытаться узнать состояние подключения 1 раз в RESOLVE_INTERVAL (5 минут)
-                                                                          // попытки будут продолжаться до первой успешной синхронизации времени
-                                                                          // до этого момента функции будильника работать не будут
-                                                                          // интервал последующих синхронизаций времени определяён в NTP_INTERVAL (30 минут)
-                                                                          // при ошибках повторной синхронизации времени функции будильника отключаться не будут
-#define RESOLVE_TIMEOUT       (1500UL)                                    // таймаут ожидания подключения к интернету в миллисекундах (1,5 секунды)
-uint64_t lastResolveTryMoment = 0UL;
+// Синхронизация не блокирует loop(): DNS и ответ NTP опрашиваются между кадрами.
+// После неудачи пауза 30 с, затем удваивается до 5 минут. Успех — раз в NTP_INTERVAL.
+#define NTP_BACKOFF_MIN_MS    (30UL * 1000UL)
+#define NTP_BACKOFF_MAX_MS    (5UL * 60UL * 1000UL)
+#define NTP_DNS_WAIT_MS       (1000UL)
+#define NTP_REPLY_WAIT_MS     (2000UL)
+
+enum NtpPhase : uint8_t { NtpIdle, NtpDns, NtpReply };
+
 IPAddress ntpServerIp = {0, 0, 0, 0};
+static NtpPhase ntpPhase = NtpIdle;
+static uint32_t ntpNextAt = 0;
+static uint32_t ntpBackoff = NTP_BACKOFF_MIN_MS;
+static uint32_t ntpPhaseAt = 0;
+static WiFiUDP ntpDnsUdp;
+static bool ntpDnsOpen = false;
+static uint16_t ntpDnsId = 0;
+static uint8_t ntpDnsServer = 0;
 static CHSV dawnColor = CHSV(0, 0, 0);                                    // цвет "рассвета"
 static CHSV dawnColorMinus1 = CHSV(0, 0, 0);                              // для большей плавности назначаем каждый новый цвет только 1/10 всех диодов; каждая следующая 1/10 часть будет "оставать" на 1 шаг
 static CHSV dawnColorMinus2 = CHSV(0, 0, 0);
@@ -22,33 +27,221 @@ static CHSV dawnColorMinus5 = CHSV(0, 0, 0);
 static uint8_t dawnCounter = 0;                                           // счётчик первых 10 шагов будильника
 
 
+static bool ntpDnsSkip(const uint8_t* buf, int len, int& pos)
+{
+  uint8_t hops = 0;
+  while (pos < len && hops < 20)
+  {
+    uint8_t lab = buf[pos];
+    if (lab == 0)
+    {
+      pos++;
+      return true;
+    }
+    if ((lab & 0xC0) == 0xC0)
+    {
+      if (pos + 1 >= len) return false;
+      pos += 2;
+      return true;
+    }
+    if ((lab & 0xC0) != 0 || pos + 1 + lab > len) return false;
+    pos += 1 + lab;
+    hops++;
+  }
+  return false;
+}
+
+static bool ntpDnsReadA(const uint8_t* buf, int len, IPAddress& ip)
+{
+  if (len < 12) return false;
+  uint16_t flags = ((uint16_t)buf[2] << 8) | buf[3];
+  if ((flags & 0x8000) == 0 || (flags & 0x000F) != 0) return false;
+  uint16_t questions = ((uint16_t)buf[4] << 8) | buf[5];
+  uint16_t answers = ((uint16_t)buf[6] << 8) | buf[7];
+  int pos = 12;
+  for (uint16_t i = 0; i < questions; i++)
+  {
+    if (!ntpDnsSkip(buf, len, pos) || pos + 4 > len) return false;
+    pos += 4;
+  }
+  for (uint16_t i = 0; i < answers; i++)
+  {
+    if (!ntpDnsSkip(buf, len, pos) || pos + 10 > len) return false;
+    uint16_t typ = ((uint16_t)buf[pos] << 8) | buf[pos + 1];
+    uint16_t rdlen = ((uint16_t)buf[pos + 8] << 8) | buf[pos + 9];
+    pos += 10;
+    if (pos + rdlen > len) return false;
+    if (typ == 1 && rdlen == 4)
+    {
+      ip = IPAddress(buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]);
+      return true;
+    }
+    pos += rdlen;
+  }
+  return false;
+}
+
+static void ntpDnsClose()
+{
+  if (ntpDnsOpen)
+  {
+    ntpDnsUdp.stop();
+    ntpDnsOpen = false;
+  }
+}
+
+static void ntpFail()
+{
+  ntpDnsClose();
+  ntpPhase = NtpIdle;
+  ntpNextAt = millis() + ntpBackoff;
+  if (ntpBackoff < NTP_BACKOFF_MAX_MS)
+  {
+    ntpBackoff *= 2UL;
+    if (ntpBackoff > NTP_BACKOFF_MAX_MS) ntpBackoff = NTP_BACKOFF_MAX_MS;
+  }
+  #ifdef GENERAL_DEBUG
+  LOG.println(F("NTP: повтор позже"));
+  #endif
+}
+
+static bool ntpStartDns()
+{
+  ntpDnsClose();
+  uint8_t query[96];
+  ntpDnsId = (uint16_t)(micros() & 0xFFFF);
+  if (ntpDnsId == 0) ntpDnsId = 1;
+  memset(query, 0, sizeof(query));
+  query[0] = (uint8_t)(ntpDnsId >> 8);
+  query[1] = (uint8_t)(ntpDnsId & 0xFF);
+  query[2] = 0x01;
+  query[5] = 0x01;
+  int pos = 12;
+  const char* label = NTP_ADDRESS;
+  while (*label != '\0')
+  {
+    const char* dot = strchr(label, '.');
+    int labLen = dot != NULL ? (int)(dot - label) : (int)strlen(label);
+    if (labLen <= 0 || labLen > 63 || pos + 1 + labLen >= (int)sizeof(query) - 5) return false;
+    query[pos++] = (uint8_t)labLen;
+    memcpy(query + pos, label, labLen);
+    pos += labLen;
+    if (dot == NULL) break;
+    label = dot + 1;
+    if (*label == '\0') return false;
+  }
+  query[pos++] = 0;
+  query[pos++] = 0;
+  query[pos++] = 1;
+  query[pos++] = 0;
+  query[pos++] = 1;
+
+  IPAddress dns = WiFi.dnsIP(ntpDnsServer);
+  if ((uint32_t)dns == 0)
+  {
+    ntpDnsServer ^= 1U;
+    dns = WiFi.dnsIP(ntpDnsServer);
+  }
+  if ((uint32_t)dns == 0) return false;
+  if (!ntpDnsUdp.begin(41555) && !ntpDnsUdp.begin(41556)) return false;
+  ntpDnsOpen = true;
+  if (!ntpDnsUdp.beginPacket(dns, 53) || ntpDnsUdp.write(query, pos) != (size_t)pos || !ntpDnsUdp.endPacket())
+  {
+    ntpDnsClose();
+    return false;
+  }
+  return true;
+}
+
+static bool ntpPollDns(IPAddress& ip)
+{
+  int packetLen = ntpDnsUdp.parsePacket();
+  if (packetLen <= 0) return false;
+  uint8_t* buf = (uint8_t*)malloc(512);
+  if (buf == NULL)
+  {
+    char dump[32];
+    while (ntpDnsUdp.read(dump, sizeof(dump)) > 0) {}
+    return false;
+  }
+  int n = ntpDnsUdp.read(buf, 512);
+  bool ok = n >= 12
+    && buf[0] == (uint8_t)(ntpDnsId >> 8)
+    && buf[1] == (uint8_t)(ntpDnsId & 0xFF)
+    && ntpDnsReadA(buf, n, ip);
+  free(buf);
+  return ok;
+}
+
+static void ntpService()
+{
+  if (WiFi.status() != WL_CONNECTED) return;
+
+  if (ntpPhase == NtpDns)
+  {
+    IPAddress ip;
+    if (ntpPollDns(ip))
+    {
+      ntpDnsClose();
+      ntpServerIp = ip;
+      ntpServerAddressResolved = true;
+      timeClient.setPoolServerIP(ip);
+      if (!timeClient.sendRequest())
+      {
+        ntpFail();
+        return;
+      }
+      ntpPhase = NtpReply;
+      ntpPhaseAt = millis();
+      return;
+    }
+    if (millis() - ntpPhaseAt >= NTP_DNS_WAIT_MS)
+    {
+      ntpDnsServer ^= 1U;
+      ntpFail();
+    }
+    return;
+  }
+
+  if (ntpPhase == NtpReply)
+  {
+    int got = timeClient.pollResponse();
+    if (got == 1)
+    {
+      timeSynched = true;
+      ntpPhase = NtpIdle;
+      ntpBackoff = NTP_BACKOFF_MIN_MS;
+      ntpNextAt = millis() + NTP_INTERVAL;
+      #ifdef GENERAL_DEBUG
+      LOG.println(F("NTP: время синхронизировано"));
+      #endif
+      return;
+    }
+    if (got < 0 || millis() - ntpPhaseAt >= NTP_REPLY_WAIT_MS)
+    {
+      ntpFail();
+    }
+    return;
+  }
+
+  if ((int32_t)(millis() - ntpNextAt) < 0) return;
+  if (!ntpStartDns())
+  {
+    ntpFail();
+    return;
+  }
+  ntpPhase = NtpDns;
+  ntpPhaseAt = millis();
+}
+
 void timeTick()
 {
   if (espMode == 1U)
   {
+    ntpService();                                                         // каждый проход loop(), без delay()
     if (timeTimer.isReady())
     {
-      if (!timeSynched)
-      {
-        if (millis() - lastResolveTryMoment >= RESOLVE_INTERVAL || lastResolveTryMoment == 0)
-        {
-          resolveNtpServerAddress(ntpServerAddressResolved);              // пытаемся получить IP адрес сервера времени (тест интернет подключения) до тех пор, пока время не будет успешно синхронизировано
-          lastResolveTryMoment = millis();
-          if (!ntpServerAddressResolved)
-          {
-            #ifdef GENERAL_DEBUG
-            LOG.println(F("Функции будильника отключены до восстановления подключения к интернету"));
-            #endif
-          }
-        }
-        if (!ntpServerAddressResolved)
-        {
-          return;                                                         // если нет интернет подключения, отключаем будильник до тех пор, пока оно не будет восстановлено
-        }
-      }
-
-      timeSynched = timeClient.update() || timeSynched;                   // если время хотя бы один раз было синхронизировано, продолжаем
-      if (!timeSynched)                                                   // если время не было синхронизиировано ни разу, отключаем будильник до тех пор, пока оно не будет синхронизировано
+      if (!timeSynched)                                                   // будильник только после первой синхронизации
       {
         return;
       }
@@ -136,39 +329,6 @@ void timeTick()
         #endif
       }
     }
-  }
-}
-
-void resolveNtpServerAddress(bool &ntpServerAddressResolved)              // функция проверки подключения к интернету
-{
-  if (ntpServerAddressResolved)
-  {
-    return;
-  }
-
-  WiFi.hostByName(NTP_ADDRESS, ntpServerIp, RESOLVE_TIMEOUT);
-  if (ntpServerIp[0] <= 0)
-  {
-    #ifdef GENERAL_DEBUG
-    if (ntpServerAddressResolved)
-    {
-      LOG.println(F("Подключение к интернету отсутствует"));
-    }
-    #endif
-
-    ntpServerAddressResolved = false;
-  }
-  else
-  {
-    #ifdef GENERAL_DEBUG
-    if (!ntpServerAddressResolved)
-    {
-      LOG.println(F("Подключение к интернету установлено"));
-    }
-    #endif
-
-    ntpServerAddressResolved = true;
-    timeClient.setPoolServerIP(ntpServerIp);                               // дальше NTP-запрос идёт на IP, без повторного hostByName на 10 с
   }
 }
 

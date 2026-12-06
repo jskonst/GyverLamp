@@ -117,6 +117,44 @@ bool NTPClient::forceUpdate() {
   return true;  // return true after successful update
 }
 
+bool NTPClient::sendRequest() {
+  if (!this->_udpSetup) {
+    this->begin();
+  }
+  if (this->_poolServerName != nullptr) {
+    return false;
+  }
+  while (this->_udp->parsePacket() != 0) {
+    this->_udp->flush();
+  }
+  this->sendNTPPacket();
+  return true;
+}
+
+int NTPClient::pollResponse() {
+  if (!this->_udpSetup) {
+    return 0;
+  }
+  int cb = this->_udp->parsePacket();
+  if (cb == 0) {
+    return 0;
+  }
+  if (cb < NTP_PACKET_SIZE) {
+    this->_udp->flush();
+    return -1;
+  }
+  this->_udp->read(this->_packetBuffer, NTP_PACKET_SIZE);
+  unsigned long highWord = word(this->_packetBuffer[40], this->_packetBuffer[41]);
+  unsigned long lowWord = word(this->_packetBuffer[42], this->_packetBuffer[43]);
+  unsigned long secsSince1900 = highWord << 16 | lowWord;
+  if (secsSince1900 < SEVENZYYEARS) {
+    return -1;
+  }
+  this->_currentEpoc = secsSince1900 - SEVENZYYEARS;
+  this->_lastUpdate = millis();
+  return 1;
+}
+
 bool NTPClient::update() {
   if ((millis() - this->_lastUpdate >= this->_updateInterval)     // Update after _updateInterval
     || this->_lastUpdate == 0) {                                // Update if there was no update yet.

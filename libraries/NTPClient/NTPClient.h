@@ -70,6 +70,11 @@ class NTPClient {
      */
     bool forceUpdate();
 
+    // Неблокирующий обмен: sendRequest() только шлёт пакет, pollResponse() читает
+    // уже пришедший ответ без delay(). 1 — время принято, 0 — пакета нет, -1 — мусор.
+    bool sendRequest();
+    int pollResponse();
+
     int getDay() const;
     int getHours() const;
     int getMinutes() const;
