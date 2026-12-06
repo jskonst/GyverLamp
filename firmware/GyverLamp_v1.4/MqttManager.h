@@ -1,113 +1,98 @@
 #ifdef USE_MQTT
 /*
- * Библиотека асинхронных MQTT запросов https://github.com/marvinroger/async-mqtt-client
- * Не умеет автоматически восстанавливать разорванное соединение с MQTT брокером, поэтому требует периодической проверки подключения
- * Зависит от библиотек:
- *   ESPAsyncTCP https://github.com/me-no-dev/ESPAsyncTCP
- *   AsyncTCP https://github.com/me-no-dev/AsyncTCP
- * Лампа подписана на топик: LedLamp/LedLamp_xxxxxxxx/cmnd, где xxxxxxxx - ESP.getChipID(); payload - строка, содержащая те же команды, что отправляются приложением (регистр важен):
- *   P_ON - включить матрицу
- *   P_OFF - выключить матрицу
- *   EFF0 - сделать активным эффект №0 (нумерация с нуля)
- *   BRI44 - установить яркость 44; диапазон [1..255]
- *   SPD3 - установить скорость 3; диапазон [1..255]
- *   SCA1 - установить масштаб 1; диапазон [1..100]
- *   ALM_SET1 ON - завести будильник 1 (понедельник); ON - вкл, OFF - выкл
- *   ALM_SET1 390 - установить время будильника 1 (понедельник) на 06:30 (количество минут от начала суток)
- *   DAWN1 - установить "рассвет" за 5 минут до будильника (1 = 5 минут - номер опции в выпадающем списке в приложении, нумерация с единицы)
- *   TMR_SET 1 3 300 - установить таймер; описание параметров - см. команду TMR ниже
- *   FAV_SET 1 60 120 0 0 1 0 0 0 0 0 1 1 0 0 1 0 0 0 0 0 0 1 0 0 0 1 0 0 0 - установить режим "избранное", параметры - см. команду FAV ниже
- *   BTN ON - разблокировать кнопку на лампе
- *   BTN OFF - заблокировать кнопку на лампе
- * Лампа отправляет своё состояние сразу после включения и после каждого изменения в топик LedLamp/LedLamp_<ChipId>/state; payload: 
- *  "CURR 7 14 4 50 1 1 1 0 1 21:25:50", где:
- *     CURR - идентификатор команды, CURR - текущее состояние лампы
- *     7 - номер текущего эффекта
- *     14 - яркость
- *     4 - скорость
- *     50 - масштаб
- *     1 - признак "матрица включена"
- *     1 - режим ESP_MODE
- *     1 - признак USE_NTP (пытаться синхронизировать время по серверам времени в интернете)
- *     0 - признак "работает таймер"
- *     1 - признак "кнопка разблокирована"
- *     21:25:50 - текущее время (если не синхронизировано, показывает время от старта модуля)
- *  "ALMS 1 0 0 0 0 0 0 0 390 0 0 0 0 0 0 1"
- *     ALMS - идентификатор команды, ALMS - настройки будильников
- *     первые 7 цифр - признак "будильник заведён" по дням недели, начиная с понедельника
- *     последующие 7 цифр - время в минутах от начала суток, на которое заведён будильник (по дням недели); 390 = 06:30
- *     последняя цифра - опция "рассвет за ... минут", цифра указывает на номер значения в выпадающем списке: 1 - 5 минут, 2 - 10 минут... (см. в приложении)
- *  "TMR 1 3 300"
- *     TMR - идентификатор команды, TMR - таймер
- *     1 - признак "таймер взведён"
- *     3 - опция "выключить лампу через ...", цифра указывает на номер значения в выпадающем списке: 1 - не выключать, 2 - 1 минута... (см. в приложении)
- *     300 - количество секунд, через которое выключится лампа (0 - не выключать)
- *  "FAV 1 60 120 0 0 1 0 0 0 0 0 1 1 0 0 1 0 0 0 0 0 0 1 0 0 0 1 0 0 0"
- *     FAV - идентификатор команды, FAV - избранное
- *     1 - режим "избранное" включен
- *     60 - интервал смены эффектов в секундах
- *     120 - случайный разброс смены эффектов (применяется дополнительно к интервалу) в секундах
- *     0 - признак "запомнить состояние" вкл/выкл режима "избранное" в энергонезависимую память
- *     оставшиеся цифры - признак (0/1) "эффект №... добавлен в избранные", где номер цифры соотвтетсвует номеру эффекта в списке (см. приложение)
-*/
+ * MQTT-клиент лампы (async-mqtt-client). Брокер не зашит в прошивку:
+ * хост (DNS-имя или IP), порт, логин и пароль читаются из EEPROM.
+ * Пустой хост — MQTT выключен. TLS не используется.
+ * Хост резолвится заново при каждой попытке подключения (свой DNS-запрос,
+ * без кэша lwIP), чтобы смена A-записи подхватывалась на реконнекте.
+ *
+ * Совместимость с приложением:
+ *   подписка  LedLamp/LedLamp_<ChipId>/cmnd
+ *   публикация LedLamp/LedLamp_<ChipId>/state   (retain)
+ * Дополнительно:
+ *   LedLamp/LedLamp_<ChipId>/availability       online / offline (retain, LWT)
+ *   homeassistant/light/LedLamp_<ChipId>/config
+ *   homeassistant/number/LedLamp_<ChipId>_speed/config
+ *   homeassistant/number/LedLamp_<ChipId>_scale/config
+ * Команды cmnd — те же, что у UDP; несколько простых команд в одном
+ * payload разбирает processInputBuffer() слева направо.
+ */
 
+#include <ESP8266WiFi.h>
+#include <WiFiUdp.h>
 #include <AsyncMqttClient.h>
 #include "pgmspace.h"
 #include "Constants.h"
 #include "Types.h"
+#include "HaDiscovery.h"
 
-static const char TopicBase[]          PROGMEM = "LedLamp";                     // базовая часть топиков
-static const char TopicCmnd[]          PROGMEM = "cmnd";                        // часть командных топиков (входящие команды лампе)
-static const char TopicState[]         PROGMEM = "state";                       // часть топиков состояния (ответ от лампы)
-
-static const char MqttServer[]         PROGMEM = "192.168.0.100";               // строка с IP адресом MQTT брокера
-static const uint16_t MqttPort                 = 1883U;                         // порт MQTT брокера
-static const char MqttUser[]           PROGMEM = "";                            // пользователь MQTT брокера
-static const char MqttPassword[]       PROGMEM = "";                            // пароль пользователя MQTT брокера
-static const char MqttClientIdPrefix[] PROGMEM = "LedLamp_";                    // id клиента MQTT брокера (к нему будет добавлен ESP.getChipId)
+static const char TopicBase[]           PROGMEM = "LedLamp";
+static const char TopicCmnd[]           PROGMEM = "cmnd";
+static const char TopicState[]          PROGMEM = "state";
+static const char TopicAvailability[]   PROGMEM = "availability";
+static const char MqttClientIdPrefix[]  PROGMEM = "LedLamp_";
+static const char MqttOnline[]                   = "online";
+static const char MqttOffline[]                  = "offline";
 
 
 class MqttManager
 {
   public:
     static uint32_t mqttLastConnectingAttempt;
-    static void setupMqtt(AsyncMqttClient* mqttClient, char* lampInputBuffer, SendCurrentDelegate sendCurrentDelegate);
+    static bool enabled;
+    static void setupMqtt(AsyncMqttClient* mqttClient, char* lampInputBuffer, SendCurrentDelegate sendCurrentDelegate,
+      const char* host, uint16_t port, const char* user, const char* password);
     static void mqttConnect();
     static void onMqttConnect(bool sessionPresent);
     static void onMqttDisconnect(AsyncMqttClientDisconnectReason reason);
     static void onMqttMessage(char *topic, char* payload, AsyncMqttClientMessageProperties properties, size_t len, size_t index, size_t total);
-    static bool publish(const char *topic, const char *value);
+    static bool publish(const char *topic, const char *value, size_t length = 0);
     static void publishState();
     static bool needToPublish;
     static char mqttBuffer[MAX_UDP_BUFFER_SIZE];
   private:
     static char* mqttServer;
+    static uint16_t mqttPort;
     static char* mqttUser;
     static char* mqttPassword;
-    static char* topicInput;                                                    // TopicBase + '/' + MqttClientIdPrefix + ESP.getChipId + '/' + TopicCmnd
-    static char* topicOutput;                                                   // TopicBase + '/' + MqttClientIdPrefix + ESP.getChipId + '/' + TopicState
+    static char* topicInput;
+    static char* topicOutput;
+    static char* topicAvailability;
     static char* clientId;
-    static char* lampInputBuffer;                                               // ссылка на inputBuffer для записи в него пришедшей MQTT команды и последующей её обработки лампой
+    static char* lampInputBuffer;
     static AsyncMqttClient* mqttClient;
-    static const uint8_t qos = 0U;                                              // MQTT quality of service
-    static const uint32_t connectionTimeout = MQTT_RECONNECT_TIME * 1000U;      // период времени для проверки (пере)подключения к MQTT брокеру, 10 секунд
+    static const uint8_t qos = 0U;
+    static const uint32_t connectionTimeout = MQTT_RECONNECT_TIME * 1000U;
     static char* byteToHex(char *out, uint8_t value);
     static bool allocStr(char **str, const char *src);
     static bool allocStr_P(char **str, PGM_P src);
+    static bool resolveBroker(const char* host, IPAddress& ip);
+    static bool queryDns(const IPAddress& dnsServer, const char* host, IPAddress& ip);
+    static bool dnsSkipName(const uint8_t* buf, int len, int& pos);
+    static bool dnsReadA(const uint8_t* buf, int len, IPAddress& ip);
+    static void publishDiscovery();
+    static bool publishWithChip(const char* topic, PGM_P payload);
     static SendCurrentDelegate sendCurrentDelegate;
 };
 
 
-void MqttManager::setupMqtt(AsyncMqttClient* mqttClient, char* lampInputBuffer, SendCurrentDelegate sendCurrentDelegate)
+void MqttManager::setupMqtt(AsyncMqttClient* mqttClient, char* lampInputBuffer, SendCurrentDelegate sendCurrentDelegate,
+  const char* host, uint16_t port, const char* user, const char* password)
 {
-  allocStr_P(&MqttManager::mqttServer, MqttServer);
-  allocStr_P(&MqttManager::mqttUser, MqttUser);
-  allocStr_P(&MqttManager::mqttPassword, MqttPassword);
+  MqttManager::enabled = false;
+  if (mqttClient == NULL || host == NULL || host[0] == '\0')
+  {
+    return;
+  }
+
+  allocStr(&MqttManager::mqttServer, host);
+  allocStr(&MqttManager::mqttUser, user);
+  allocStr(&MqttManager::mqttPassword, password);
+  MqttManager::mqttPort = port == 0 ? 1883U : port;
 
   MqttManager::mqttClient = mqttClient;
   MqttManager::lampInputBuffer = lampInputBuffer;
   MqttManager::sendCurrentDelegate = sendCurrentDelegate;
-  MqttManager::mqttClient->setServer(MqttManager::mqttServer, MqttPort);
 
   char clientIdBuf[sizeof(MqttClientIdPrefix) + 8];
   strcpy_P(clientIdBuf, MqttClientIdPrefix);
@@ -118,61 +103,113 @@ void MqttManager::setupMqtt(AsyncMqttClient* mqttClient, char* lampInputBuffer, 
   }
   allocStr(&clientId, clientIdBuf);
   MqttManager::mqttClient->setClientId(clientId);
+  MqttManager::mqttClient->setKeepAlive(15);
+  MqttManager::mqttClient->setCleanSession(true);
 
   if (MqttManager::mqttUser != NULL)
   {
-    MqttManager::mqttClient->setCredentials(MqttManager::mqttUser, MqttManager::mqttPassword);
+    MqttManager::mqttClient->setCredentials(MqttManager::mqttUser, MqttManager::mqttPassword != NULL ? MqttManager::mqttPassword : "");
   }
 
   uint8_t topicLength = sizeof(TopicBase) + 1 + strlen(clientId) + 1 + sizeof(TopicCmnd) + 1;
   topicInput = (char*)malloc(topicLength);
-  sprintf_P(topicInput, PSTR("%s/%s/%s"), TopicBase, clientId, TopicCmnd);      // topicInput = TopicBase + '/' + MqttClientIdPrefix + ESP.getChipId + '/' + TopicCmnd
+  sprintf_P(topicInput, PSTR("%s/%s/%s"), TopicBase, clientId, TopicCmnd);
 
   topicLength = sizeof(TopicBase) + 1 + strlen(clientId) + 1 + sizeof(TopicState) + 1;
   topicOutput = (char*)malloc(topicLength);
-  sprintf_P(topicOutput, PSTR("%s/%s/%s"), TopicBase, clientId, TopicState);    // topicOutput = TopicBase + '/' + MqttClientIdPrefix + ESP.getChipId + '/' + TopicState
+  sprintf_P(topicOutput, PSTR("%s/%s/%s"), TopicBase, clientId, TopicState);
+
+  topicLength = sizeof(TopicBase) + 1 + strlen(clientId) + 1 + sizeof(TopicAvailability) + 1;
+  topicAvailability = (char*)malloc(topicLength);
+  sprintf_P(topicAvailability, PSTR("%s/%s/%s"), TopicBase, clientId, TopicAvailability);
+
+  // LWT: брокер опубликует offline, если лампа пропадёт без DISCONNECT. Указатели живут всё время работы.
+  MqttManager::mqttClient->setWill(topicAvailability, qos, true, MqttOffline);
 
   #ifdef GENERAL_DEBUG
-  LOG.printf_P(PSTR("MQTT топик для входящих команд: %s\n"), topicInput);
-  LOG.printf_P(PSTR("MQTT топик для исходящих ответов лампы: %s\n"), topicOutput);
+  LOG.printf_P(PSTR("MQTT брокер: %s:%u\n"), MqttManager::mqttServer, MqttManager::mqttPort);
+  LOG.printf_P(PSTR("MQTT команды: %s\n"), topicInput);
+  LOG.printf_P(PSTR("MQTT состояние: %s\n"), topicOutput);
+  LOG.printf_P(PSTR("MQTT доступность: %s\n"), topicAvailability);
   #endif
 
   mqttClient->onConnect(onMqttConnect);
   mqttClient->onDisconnect(onMqttDisconnect);
   mqttClient->onMessage(onMqttMessage);
+  MqttManager::enabled = true;
 }
 
 void MqttManager::mqttConnect()
 {
-  if ((!mqttLastConnectingAttempt) || (millis() - mqttLastConnectingAttempt >= connectionTimeout))
+  if (!enabled || mqttClient == NULL || mqttServer == NULL || mqttServer[0] == '\0')
   {
-    #ifdef GENERAL_DEBUG
-    LOG.print(F("Подключение к MQTT брокеру \""));
-    LOG.print(MqttManager::mqttServer);
-    LOG.print(':');
-    LOG.print(MqttPort);
-    LOG.println(F("\"..."));
-    #endif
-    mqttClient->disconnect();
-    mqttClient->connect();
-    mqttLastConnectingAttempt = millis();
+    return;
   }
-}
-
-bool MqttManager::publish(const char *topic, const char *value)
-{
   if (mqttClient->connected())
   {
+    return;
+  }
+  if (mqttLastConnectingAttempt && (millis() - mqttLastConnectingAttempt < connectionTimeout))
+  {
+    return;
+  }
+  mqttLastConnectingAttempt = millis();
+
+  IPAddress ip;
+  if (!resolveBroker(mqttServer, ip))
+  {
     #ifdef GENERAL_DEBUG
-    LOG.print(F("Отправлено MQTT: топик \""));
-    LOG.print(topic);
-    LOG.print(F("\", значение \""));
-    LOG.print(value);
+    LOG.print(F("MQTT: не удалось разрешить \""));
+    LOG.print(mqttServer);
     LOG.println('"');
-    LOG.println();
+    #endif
+    return;
+  }
+
+  #ifdef GENERAL_DEBUG
+  LOG.print(F("MQTT подключение к \""));
+  LOG.print(mqttServer);
+  LOG.print(F("\" ("));
+  LOG.print(ip);
+  LOG.print(':');
+  LOG.print(mqttPort);
+  LOG.println(F(")..."));
+  #endif
+
+  // IP только на эту попытку. Следующий реконнект снова вызовет resolveBroker().
+  mqttClient->setServer(ip, mqttPort);
+  mqttClient->disconnect();
+  mqttClient->connect();
+}
+
+bool MqttManager::publish(const char *topic, const char *value, size_t length)
+{
+  if (mqttClient != NULL && mqttClient->connected() && topic != NULL && value != NULL)
+  {
+    if (length == 0)
+    {
+      length = strlen(value);
+    }
+
+    #ifdef GENERAL_DEBUG
+    if (length < 180)
+    {
+      LOG.print(F("Отправлено MQTT: топик \""));
+      LOG.print(topic);
+      LOG.print(F("\", значение \""));
+      LOG.print(value);
+      LOG.println('"');
+    }
+    else
+    {
+      LOG.print(F("Отправлено MQTT: топик \""));
+      LOG.print(topic);
+      LOG.print(F("\", байт "));
+      LOG.println(length);
+    }
     #endif
 
-    return mqttClient->publish(topic, qos, true, value, 0) != 0;
+    return mqttClient->publish(topic, qos, true, value, length) != 0;
   }
 
   return false;
@@ -180,17 +217,21 @@ bool MqttManager::publish(const char *topic, const char *value)
 
 void MqttManager::onMqttConnect(bool sessionPresent)
 {
+  (void)sessionPresent;
   #ifdef GENERAL_DEBUG
   LOG.println(F("Подключено к MQTT брокеру"));
   #endif
   mqttLastConnectingAttempt = 0;
 
   mqttClient->subscribe(topicInput, 1);
-  publishState();
+  publish(topicAvailability, MqttOnline);
+  publishDiscovery();
+  needToPublish = true;                                     // актуальное CURR уйдёт из loop()
 }
 
 void MqttManager::onMqttDisconnect(AsyncMqttClientDisconnectReason reason)
 {
+  (void)reason;
   #ifdef GENERAL_DEBUG
   LOG.println(F("Отключено от MQTT брокера"));
   #endif
@@ -198,52 +239,347 @@ void MqttManager::onMqttDisconnect(AsyncMqttClientDisconnectReason reason)
 
 void MqttManager::onMqttMessage(char* topic, char* payload, AsyncMqttClientMessageProperties properties, size_t len, size_t index, size_t total)
 {
-  if (payload != NULL)                                      // сохраняем пришедшее MQTT сообщение для дальнейшей обработки
+  (void)properties;
+  (void)total;
+  if (payload == NULL || lampInputBuffer == NULL || index != 0)
   {
-    strncpy(lampInputBuffer, payload, len);
-    lampInputBuffer[len] = '\0';
-    needToPublish = true;
+    return;                                                 // команды короткие, фрагменты не склеиваем
   }
 
+  size_t n = len;
+  if (n >= MAX_UDP_BUFFER_SIZE)
+  {
+    n = MAX_UDP_BUFFER_SIZE - 1;
+  }
+  memcpy(lampInputBuffer, payload, n);
+  lampInputBuffer[n] = '\0';
+  needToPublish = true;
+
   #ifdef GENERAL_DEBUG
-  LOG.print(F("Получено MQTT:"));
-  LOG.print(F(" топик \""));
+  LOG.print(F("Получено MQTT: топик \""));
   LOG.print(topic);
-  LOG.print("\"");
-  /*
-  LOG.print(F(" qos: "));
-  LOG.println(properties.qos);
-  LOG.print(F(" dup: "));
-  LOG.println(properties.dup);
-  LOG.print(F(" retain: "));
-  LOG.println(properties.retain);
-  LOG.print(F(" len: "));
-  LOG.println(len);
-  LOG.print(F(" index: "));
-  LOG.println(index);
-  LOG.print(F(" total: "));
-  LOG.println(total);
-  */
-  LOG.print(F(", значение \""));
+  LOG.print(F("\", значение \""));
   LOG.print(lampInputBuffer);
-  LOG.println("\"");
-  LOG.println();
+  LOG.println('"');
   #endif
 }
 
 void MqttManager::publishState()
 {
-  if (mqttBuffer == NULL || strlen(mqttBuffer) <= 0)
+  if (!enabled || mqttClient == NULL || !mqttClient->connected() || topicOutput == NULL)
   {
-    sendCurrentDelegate(mqttBuffer);                        // если буфер MQTT ответа не задан, но метод MQTT публикации вызван, закполняем его текущим состоянием лампы
+    return;                                                 // флаг needToPublish не сбрасываем — повторим после connect
   }
 
-  if (mqttBuffer != NULL && strlen(mqttBuffer) > 0)
+  if (mqttBuffer[0] == '\0')
   {
-    publish(topicOutput, mqttBuffer);                       // публикация буфера MQTT ответа
-    mqttBuffer[0] = '\0';                                   // очистка буфера
-    needToPublish = false;                                  // сброс флага для предотвращения повторной публикации
+    if (sendCurrentDelegate != NULL)
+    {
+      sendCurrentDelegate(mqttBuffer);
+    }
   }
+
+  if (mqttBuffer[0] == '\0')
+  {
+    return;
+  }
+
+  if (!publish(topicOutput, mqttBuffer))
+  {
+    return;
+  }
+
+  // ALMS/TMR/FAV тоже уходят в state. Следом публикуем CURR, чтобы retained-состояние
+  // для Home Assistant не зависало на ответе, который шаблон света игнорирует.
+  bool isCurr = strncmp_P(mqttBuffer, PSTR("CURR"), 4) == 0;
+  mqttBuffer[0] = '\0';
+  if (!isCurr && sendCurrentDelegate != NULL)
+  {
+    sendCurrentDelegate(mqttBuffer);
+    if (mqttBuffer[0] != '\0' && !publish(topicOutput, mqttBuffer))
+    {
+      return;
+    }
+    mqttBuffer[0] = '\0';
+  }
+
+  if (lampInputBuffer == NULL || lampInputBuffer[0] == '\0')
+  {
+    needToPublish = false;
+  }
+}
+
+bool MqttManager::resolveBroker(const char* host, IPAddress& ip)
+{
+  if (host == NULL || host[0] == '\0')
+  {
+    return false;
+  }
+
+  bool numeric = true;
+  for (const char* p = host; *p != '\0'; ++p)
+  {
+    if ((*p < '0' || *p > '9') && *p != '.')
+    {
+      numeric = false;
+      break;
+    }
+  }
+  if (numeric && ip.fromString(host))
+  {
+    return true;
+  }
+
+  char name[80];
+  strncpy(name, host, sizeof(name) - 1);
+  name[sizeof(name) - 1] = '\0';
+  size_t nameLen = strlen(name);
+  if (nameLen > 0 && name[nameLen - 1] == '.')
+  {
+    name[--nameLen] = '\0';
+  }
+  if (name[0] == '\0')
+  {
+    return false;
+  }
+
+  // Имена .local — mDNS, их не отдаёт unicast DNS роутера.
+  if (nameLen >= 6 && strcasecmp(name + nameLen - 6, ".local") == 0)
+  {
+    return WiFi.hostByName(name, ip) == 1;
+  }
+
+  IPAddress dns = WiFi.dnsIP();
+  if ((uint32_t)dns != 0 && queryDns(dns, name, ip))
+  {
+    return true;
+  }
+  dns = WiFi.dnsIP(1);
+  if ((uint32_t)dns != 0 && queryDns(dns, name, ip))
+  {
+    return true;
+  }
+  return false;
+}
+
+bool MqttManager::queryDns(const IPAddress& dnsServer, const char* host, IPAddress& ip)
+{
+  uint8_t query[128];
+  uint16_t qid = (uint16_t)(micros() & 0xFFFF);
+  if (qid == 0)
+  {
+    qid = 1;
+  }
+  memset(query, 0, sizeof(query));
+  query[0] = (uint8_t)(qid >> 8);
+  query[1] = (uint8_t)(qid & 0xFF);
+  query[2] = 0x01;                                          // RD: рекурсия на резолвере роутера
+  query[5] = 0x01;                                          // один вопрос
+
+  int pos = 12;
+  const char* label = host;
+  while (*label != '\0')
+  {
+    const char* dot = strchr(label, '.');
+    int labLen = dot != NULL ? (int)(dot - label) : (int)strlen(label);
+    if (labLen <= 0 || labLen > 63 || pos + 1 + labLen >= (int)sizeof(query) - 5)
+    {
+      return false;
+    }
+    query[pos++] = (uint8_t)labLen;
+    memcpy(query + pos, label, labLen);
+    pos += labLen;
+    if (dot == NULL)
+    {
+      break;
+    }
+    label = dot + 1;
+    if (*label == '\0')
+    {
+      return false;                                        // пустая метка
+    }
+  }
+  query[pos++] = 0;
+  query[pos++] = 0;
+  query[pos++] = 1;                                         // QTYPE A
+  query[pos++] = 0;
+  query[pos++] = 1;                                         // QCLASS IN
+  int queryLen = pos;
+
+  WiFiUDP dnsUdp;
+  if (!dnsUdp.begin(41553) && !dnsUdp.begin(41554))
+  {
+    return false;
+  }
+  if (!dnsUdp.beginPacket(dnsServer, 53) || dnsUdp.write(query, queryLen) != (size_t)queryLen || !dnsUdp.endPacket())
+  {
+    dnsUdp.stop();
+    return false;
+  }
+
+  uint8_t* buf = (uint8_t*)malloc(512);
+  if (buf == NULL)
+  {
+    dnsUdp.stop();
+    return false;
+  }
+
+  bool ok = false;
+  uint32_t started = millis();
+  while (millis() - started < 1500UL)
+  {
+    ESP.wdtFeed();
+    int packetLen = dnsUdp.parsePacket();
+    if (packetLen <= 0)
+    {
+      delay(1);
+      continue;
+    }
+    int n = dnsUdp.read(buf, 512);
+    if (n >= 12 && buf[0] == query[0] && buf[1] == query[1] && dnsReadA(buf, n, ip))
+    {
+      ok = true;
+      break;
+    }
+  }
+
+  free(buf);
+  dnsUdp.stop();
+  return ok;
+}
+
+bool MqttManager::dnsSkipName(const uint8_t* buf, int len, int& pos)
+{
+  uint8_t hops = 0;
+  while (pos < len && hops < 20)
+  {
+    uint8_t lab = buf[pos];
+    if (lab == 0)
+    {
+      pos++;
+      return true;
+    }
+    if ((lab & 0xC0) == 0xC0)
+    {
+      if (pos + 1 >= len)
+      {
+        return false;
+      }
+      pos += 2;
+      return true;
+    }
+    if ((lab & 0xC0) != 0 || pos + 1 + lab > len)
+    {
+      return false;
+    }
+    pos += 1 + lab;
+    hops++;
+  }
+  return false;
+}
+
+bool MqttManager::dnsReadA(const uint8_t* buf, int len, IPAddress& ip)
+{
+  if (len < 12)
+  {
+    return false;
+  }
+  uint16_t flags = ((uint16_t)buf[2] << 8) | buf[3];
+  if ((flags & 0x8000) == 0 || (flags & 0x000F) != 0)
+  {
+    return false;                                           // не ответ, либо rcode != NOERROR
+  }
+  uint16_t questions = ((uint16_t)buf[4] << 8) | buf[5];
+  uint16_t answers = ((uint16_t)buf[6] << 8) | buf[7];
+  int pos = 12;
+  for (uint16_t i = 0; i < questions; i++)
+  {
+    if (!dnsSkipName(buf, len, pos) || pos + 4 > len)
+    {
+      return false;
+    }
+    pos += 4;
+  }
+  for (uint16_t i = 0; i < answers; i++)
+  {
+    if (!dnsSkipName(buf, len, pos) || pos + 10 > len)
+    {
+      return false;
+    }
+    uint16_t typ = ((uint16_t)buf[pos] << 8) | buf[pos + 1];
+    uint16_t rdlen = ((uint16_t)buf[pos + 8] << 8) | buf[pos + 9];
+    pos += 10;
+    if (pos + rdlen > len)
+    {
+      return false;
+    }
+    if (typ == 1 && rdlen == 4)
+    {
+      ip = IPAddress(buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]);
+      return true;
+    }
+    pos += rdlen;
+  }
+  return false;
+}
+
+void MqttManager::publishDiscovery()
+{
+  if (clientId == NULL)
+  {
+    return;
+  }
+  char topic[72];
+  snprintf_P(topic, sizeof(topic), PSTR("homeassistant/light/%s/config"), clientId);
+  publishWithChip(topic, HA_LIGHT_CONFIG);
+  snprintf_P(topic, sizeof(topic), PSTR("homeassistant/number/%s_speed/config"), clientId);
+  publishWithChip(topic, HA_SPEED_CONFIG);
+  snprintf_P(topic, sizeof(topic), PSTR("homeassistant/number/%s_scale/config"), clientId);
+  publishWithChip(topic, HA_SCALE_CONFIG);
+}
+
+bool MqttManager::publishWithChip(const char* topic, PGM_P payload)
+{
+  size_t len = strlen_P(payload);
+  if (len == 0 || len > 2900 || clientId == NULL || strlen(clientId) < 16)
+  {
+    return false;
+  }
+  char* buf = (char*)malloc(len + 1);
+  if (buf == NULL)
+  {
+    #ifdef GENERAL_DEBUG
+    LOG.println(F("MQTT: нет памяти для discovery"));
+    #endif
+    return false;
+  }
+  memcpy_P(buf, payload, len + 1);
+  const char* hex = clientId + strlen_P(MqttClientIdPrefix);
+  for (char* p = buf; (p = strstr(p, "XXXXXXXX")) != NULL; p += 8)
+  {
+    memcpy(p, hex, 8);
+  }
+
+  bool ok = false;
+  for (uint8_t attempt = 0; attempt < 40 && !ok; attempt++)
+  {
+    ok = publish(topic, buf, len);
+    if (!ok)
+    {
+      delay(25);
+      ESP.wdtFeed();
+    }
+  }
+  free(buf);
+
+  #ifdef GENERAL_DEBUG
+  if (!ok)
+  {
+    LOG.print(F("MQTT: не отправлен discovery "));
+    LOG.println(topic);
+  }
+  #endif
+  return ok;
 }
 
 char* MqttManager::byteToHex(char *out, uint8_t value)
