@@ -3,8 +3,12 @@
  * MQTT-клиент лампы (async-mqtt-client). Брокер не зашит в прошивку:
  * хост (DNS-имя или IP), порт, логин и пароль читаются из EEPROM.
  * Пустой хост — MQTT выключен. TLS не используется.
- * Хост резолвится заново при каждой попытке подключения (свой DNS-запрос,
- * без кэша lwIP), чтобы смена A-записи подхватывалась на реконнекте.
+ * Имя брокера резолвится из loop() без блокировки: короткий опрос DNS,
+ * экспоненциальная пауза при неудаче, последний удачный IP для переподключений.
+ * Чистый IP не резолвится. Discovery и birth публикуются тоже из loop(),
+ * по одному пакету за проход, без delay(): если TCP-буфер полон, попытка
+ * продолжится на следующем круге. При homeassistant/status = online
+ * discovery публикуется снова.
  *
  * Совместимость с приложением:
  *   подписка  LedLamp/LedLamp_<ChipId>/cmnd
@@ -33,6 +37,12 @@ static const char TopicAvailability[]   PROGMEM = "availability";
 static const char MqttClientIdPrefix[]  PROGMEM = "LedLamp_";
 static const char MqttOnline[]                   = "online";
 static const char MqttOffline[]                  = "offline";
+static const char HaStatusTopic[]                = "homeassistant/status";
+
+static const uint32_t MQTT_BACKOFF_MIN_MS        = 2000UL;
+static const uint32_t MQTT_BACKOFF_MAX_MS        = 60000UL;
+static const uint32_t MQTT_DNS_WAIT_MS           = 300UL;
+static const uint32_t MQTT_DNS_REFRESH_MS        = 180000UL;
 
 
 class MqttManager
@@ -42,7 +52,7 @@ class MqttManager
     static bool enabled;
     static void setupMqtt(AsyncMqttClient* mqttClient, char* lampInputBuffer, SendCurrentDelegate sendCurrentDelegate,
       const char* host, uint16_t port, const char* user, const char* password);
-    static void mqttConnect();
+    static void mqttLoop();
     static void onMqttConnect(bool sessionPresent);
     static void onMqttDisconnect(AsyncMqttClientDisconnectReason reason);
     static void onMqttMessage(char *topic, char* payload, AsyncMqttClientMessageProperties properties, size_t len, size_t index, size_t total);
@@ -62,16 +72,49 @@ class MqttManager
     static char* lampInputBuffer;
     static AsyncMqttClient* mqttClient;
     static const uint8_t qos = 0U;
-    static const uint32_t connectionTimeout = MQTT_RECONNECT_TIME * 1000U;
     static char* byteToHex(char *out, uint8_t value);
     static bool allocStr(char **str, const char *src);
     static bool allocStr_P(char **str, PGM_P src);
-    static bool resolveBroker(const char* host, IPAddress& ip);
-    static bool queryDns(const IPAddress& dnsServer, const char* host, IPAddress& ip);
+    static bool hostIsNumeric;
+    static bool hostIsMdns;
+    static IPAddress numericIp;
+    static IPAddress lastGoodIp;
+    static bool hasLastGoodIp;
+    static IPAddress connectedIp;
+    static bool hasConnectedIp;
+    static uint32_t nextConnectAt;
+    static uint32_t connectBackoff;
+    static uint32_t nextDnsAt;
+    static uint32_t dnsBackoff;
+    static uint32_t dnsStarted;
+    static bool dnsWaiting;
+    static WiFiUDP dnsUdp;
+    static bool dnsUdpOpen;
+    static uint16_t dnsQueryId;
+    static uint8_t dnsServerIndex;
+    static bool needSubCmnd;
+    static bool needSubHa;
+    static bool needOnline;
+    static bool needDiscovery;
+    static bool rediscover;
+    static bool linkDown;
+    static uint8_t discoveryStep;
+    static char* discoveryBuf;
+    static size_t discoveryLen;
+    static char discoveryTopic[72];
+    static void serviceDns();
+    static void serviceConnect();
+    static void serviceOutbound();
+    static bool beginDnsQuery();
+    static bool pollDns(IPAddress& ip);
+    static void closeDns();
+    static void noteResolved(const IPAddress& ip);
+    static void growBackoff(uint32_t& backoff);
+    static void freeDiscovery();
+    static bool prepareDiscovery(PGM_P payload);
+    static bool publishDiscoveryStep();
     static bool dnsSkipName(const uint8_t* buf, int len, int& pos);
     static bool dnsReadA(const uint8_t* buf, int len, IPAddress& ip);
-    static void publishDiscovery();
-    static bool publishWithChip(const char* topic, PGM_P payload);
     static SendCurrentDelegate sendCurrentDelegate;
 };
 
@@ -133,53 +176,218 @@ void MqttManager::setupMqtt(AsyncMqttClient* mqttClient, char* lampInputBuffer, 
   LOG.printf_P(PSTR("MQTT доступность: %s\n"), topicAvailability);
   #endif
 
+  hostIsNumeric = false;
+  hostIsMdns = false;
+  hasLastGoodIp = false;
+  hasConnectedIp = false;
+  bool numeric = mqttServer[0] != '\0';
+  for (const char* p = mqttServer; *p != '\0'; ++p)
+  {
+    if ((*p < '0' || *p > '9') && *p != '.')
+    {
+      numeric = false;
+      break;
+    }
+  }
+  if (numeric && numericIp.fromString(mqttServer))
+  {
+    hostIsNumeric = true;
+    lastGoodIp = numericIp;
+    hasLastGoodIp = true;
+  }
+  else
+  {
+    size_t nameLen = strlen(mqttServer);
+    if (nameLen > 0 && mqttServer[nameLen - 1] == '.')
+    {
+      mqttServer[--nameLen] = '\0';
+    }
+    if (nameLen >= 6 && strcasecmp(mqttServer + nameLen - 6, ".local") == 0)
+    {
+      hostIsMdns = true;
+    }
+  }
+
+  connectBackoff = MQTT_BACKOFF_MIN_MS;
+  dnsBackoff = MQTT_BACKOFF_MIN_MS;
+  nextConnectAt = 0;
+  nextDnsAt = 0;
+  dnsWaiting = false;
+  dnsUdpOpen = false;
+  dnsServerIndex = 0;
+
   mqttClient->onConnect(onMqttConnect);
   mqttClient->onDisconnect(onMqttDisconnect);
   mqttClient->onMessage(onMqttMessage);
-  MqttManager::enabled = true;
+  MqttManager::enabled = mqttServer[0] != '\0';
 }
 
-void MqttManager::mqttConnect()
+void MqttManager::mqttLoop()
 {
-  if (!enabled || mqttClient == NULL || mqttServer == NULL || mqttServer[0] == '\0')
+  if (!enabled || mqttClient == NULL || mqttServer == NULL)
   {
     return;
   }
+
+  if (linkDown && !mqttClient->connected())
+  {
+    freeDiscovery();
+    needSubCmnd = false;
+    needSubHa = false;
+    needOnline = false;
+    needDiscovery = false;
+    linkDown = false;
+  }
+
+  if (!WiFi.isConnected())
+  {
+    if (dnsWaiting)
+    {
+      closeDns();
+      dnsWaiting = false;
+    }
+    return;
+  }
+
+  serviceDns();
+  serviceConnect();
+
+  if (!mqttClient->connected())
+  {
+    return;
+  }
+
+  serviceOutbound();
+}
+
+void MqttManager::growBackoff(uint32_t& backoff)
+{
+  if (backoff < MQTT_BACKOFF_MAX_MS)
+  {
+    backoff *= 2U;
+    if (backoff > MQTT_BACKOFF_MAX_MS)
+    {
+      backoff = MQTT_BACKOFF_MAX_MS;
+    }
+  }
+}
+
+void MqttManager::closeDns()
+{
+  if (dnsUdpOpen)
+  {
+    dnsUdp.stop();
+    dnsUdpOpen = false;
+  }
+}
+
+void MqttManager::noteResolved(const IPAddress& ip)
+{
+  bool changed = !hasLastGoodIp || ip != lastGoodIp;
+  lastGoodIp = ip;
+  hasLastGoodIp = true;
+  dnsBackoff = MQTT_BACKOFF_MIN_MS;
+
+  if (mqttClient->connected())
+  {
+    nextDnsAt = millis() + MQTT_DNS_REFRESH_MS;
+    if (changed && hasConnectedIp && connectedIp != ip)
+    {
+      mqttClient->disconnect(true);
+      connectBackoff = MQTT_BACKOFF_MIN_MS;
+      nextConnectAt = millis();
+    }
+  }
+  else
+  {
+    nextDnsAt = millis() + MQTT_BACKOFF_MIN_MS;
+    if (changed)
+    {
+      connectBackoff = MQTT_BACKOFF_MIN_MS;
+      nextConnectAt = millis();
+    }
+  }
+
+  #ifdef GENERAL_DEBUG
+  LOG.print(F("MQTT DNS "));
+  LOG.print(mqttServer);
+  LOG.print(F(" -> "));
+  LOG.println(ip);
+  #endif
+}
+
+void MqttManager::serviceDns()
+{
+  if (hostIsNumeric)
+  {
+    return;
+  }
+
+  if (dnsWaiting)
+  {
+    IPAddress resolved;
+    if (pollDns(resolved))
+    {
+      closeDns();
+      dnsWaiting = false;
+      noteResolved(resolved);
+      return;
+    }
+    if (millis() - dnsStarted >= MQTT_DNS_WAIT_MS)
+    {
+      closeDns();
+      dnsWaiting = false;
+      dnsServerIndex ^= 1U;
+      growBackoff(dnsBackoff);
+      nextDnsAt = millis() + dnsBackoff;
+      #ifdef GENERAL_DEBUG
+      LOG.println(F("MQTT DNS: нет ответа"));
+      #endif
+    }
+    return;
+  }
+
+  if ((int32_t)(millis() - nextDnsAt) < 0)
+  {
+    return;
+  }
+  if (!beginDnsQuery())
+  {
+    growBackoff(dnsBackoff);
+    nextDnsAt = millis() + dnsBackoff;
+    return;
+  }
+  dnsWaiting = true;
+  dnsStarted = millis();
+}
+
+void MqttManager::serviceConnect()
+{
   if (mqttClient->connected())
   {
     return;
   }
-  if (mqttLastConnectingAttempt && (millis() - mqttLastConnectingAttempt < connectionTimeout))
+  if ((int32_t)(millis() - nextConnectAt) < 0)
   {
     return;
   }
-  mqttLastConnectingAttempt = millis();
-
-  IPAddress ip;
-  if (!resolveBroker(mqttServer, ip))
+  if (!hasLastGoodIp)
   {
-    #ifdef GENERAL_DEBUG
-    LOG.print(F("MQTT: не удалось разрешить \""));
-    LOG.print(mqttServer);
-    LOG.println('"');
-    #endif
-    return;
+    return;                                                 // ждём первый успешный DNS, эффекты не блокируем
   }
 
   #ifdef GENERAL_DEBUG
-  LOG.print(F("MQTT подключение к \""));
-  LOG.print(mqttServer);
-  LOG.print(F("\" ("));
-  LOG.print(ip);
+  LOG.print(F("MQTT подключение к "));
+  LOG.print(lastGoodIp);
   LOG.print(':');
-  LOG.print(mqttPort);
-  LOG.println(F(")..."));
+  LOG.println(mqttPort);
   #endif
 
-  // IP только на эту попытку. Следующий реконнект снова вызовет resolveBroker().
-  mqttClient->setServer(ip, mqttPort);
-  mqttClient->disconnect();
+  mqttClient->setServer(lastGoodIp, mqttPort);
   mqttClient->connect();
+  uint32_t wait = connectBackoff;
+  growBackoff(connectBackoff);
+  nextConnectAt = millis() + wait;
 }
 
 bool MqttManager::publish(const char *topic, const char *value, size_t length)
@@ -222,16 +430,28 @@ void MqttManager::onMqttConnect(bool sessionPresent)
   LOG.println(F("Подключено к MQTT брокеру"));
   #endif
   mqttLastConnectingAttempt = 0;
-
-  mqttClient->subscribe(topicInput, 1);
-  publish(topicAvailability, MqttOnline);
-  publishDiscovery();
-  needToPublish = true;                                     // актуальное CURR уйдёт из loop()
+  connectBackoff = MQTT_BACKOFF_MIN_MS;
+  linkDown = false;
+  freeDiscovery();
+  if (hasLastGoodIp)
+  {
+    connectedIp = lastGoodIp;
+    hasConnectedIp = true;
+  }
+  // Только флаги. Публикация из callback на ESP8266 вешает стек и watchdog.
+  needSubCmnd = true;
+  needSubHa = true;
+  needOnline = true;
+  needDiscovery = true;
+  discoveryStep = 0;
+  needToPublish = true;
 }
 
 void MqttManager::onMqttDisconnect(AsyncMqttClientDisconnectReason reason)
 {
   (void)reason;
+  linkDown = true;
+  hasConnectedIp = false;
   #ifdef GENERAL_DEBUG
   LOG.println(F("Отключено от MQTT брокера"));
   #endif
@@ -241,9 +461,32 @@ void MqttManager::onMqttMessage(char* topic, char* payload, AsyncMqttClientMessa
 {
   (void)properties;
   (void)total;
-  if (payload == NULL || lampInputBuffer == NULL || index != 0)
+  if (payload == NULL || index != 0)
   {
     return;                                                 // команды короткие, фрагменты не склеиваем
+  }
+
+  if (topic != NULL && strcmp(topic, HaStatusTopic) == 0)
+  {
+    // Home Assistant шлёт retained "online" при своём старте — discovery повторяем из loop().
+    if (len >= 6 && memcmp(payload, MqttOnline, 6) == 0)
+    {
+      size_t i = 6;
+      while (i < len && (payload[i] == '\n' || payload[i] == '\r' || payload[i] == ' ' || payload[i] == '\0'))
+      {
+        i++;
+      }
+      if (i == len)
+      {
+        rediscover = true;
+      }
+    }
+    return;
+  }
+
+  if (lampInputBuffer == NULL)
+  {
+    return;
   }
 
   size_t n = len;
@@ -309,75 +552,28 @@ void MqttManager::publishState()
   }
 }
 
-bool MqttManager::resolveBroker(const char* host, IPAddress& ip)
+bool MqttManager::beginDnsQuery()
 {
-  if (host == NULL || host[0] == '\0')
+  closeDns();
+  if (mqttServer == NULL || mqttServer[0] == '\0')
   {
     return false;
   }
 
-  bool numeric = true;
-  for (const char* p = host; *p != '\0'; ++p)
-  {
-    if ((*p < '0' || *p > '9') && *p != '.')
-    {
-      numeric = false;
-      break;
-    }
-  }
-  if (numeric && ip.fromString(host))
-  {
-    return true;
-  }
-
-  char name[80];
-  strncpy(name, host, sizeof(name) - 1);
-  name[sizeof(name) - 1] = '\0';
-  size_t nameLen = strlen(name);
-  if (nameLen > 0 && name[nameLen - 1] == '.')
-  {
-    name[--nameLen] = '\0';
-  }
-  if (name[0] == '\0')
-  {
-    return false;
-  }
-
-  // Имена .local — mDNS, их не отдаёт unicast DNS роутера.
-  if (nameLen >= 6 && strcasecmp(name + nameLen - 6, ".local") == 0)
-  {
-    return WiFi.hostByName(name, ip) == 1;
-  }
-
-  IPAddress dns = WiFi.dnsIP();
-  if ((uint32_t)dns != 0 && queryDns(dns, name, ip))
-  {
-    return true;
-  }
-  dns = WiFi.dnsIP(1);
-  if ((uint32_t)dns != 0 && queryDns(dns, name, ip))
-  {
-    return true;
-  }
-  return false;
-}
-
-bool MqttManager::queryDns(const IPAddress& dnsServer, const char* host, IPAddress& ip)
-{
   uint8_t query[128];
-  uint16_t qid = (uint16_t)(micros() & 0xFFFF);
-  if (qid == 0)
+  dnsQueryId = (uint16_t)(micros() & 0xFFFF);
+  if (dnsQueryId == 0)
   {
-    qid = 1;
+    dnsQueryId = 1;
   }
   memset(query, 0, sizeof(query));
-  query[0] = (uint8_t)(qid >> 8);
-  query[1] = (uint8_t)(qid & 0xFF);
-  query[2] = 0x01;                                          // RD: рекурсия на резолвере роутера
-  query[5] = 0x01;                                          // один вопрос
+  query[0] = (uint8_t)(dnsQueryId >> 8);
+  query[1] = (uint8_t)(dnsQueryId & 0xFF);
+  query[2] = hostIsMdns ? 0x00 : 0x01;                      // mDNS без RD, unicast — с рекурсией
+  query[5] = 0x01;
 
   int pos = 12;
-  const char* label = host;
+  const char* label = mqttServer;
   while (*label != '\0')
   {
     const char* dot = strchr(label, '.');
@@ -396,56 +592,199 @@ bool MqttManager::queryDns(const IPAddress& dnsServer, const char* host, IPAddre
     label = dot + 1;
     if (*label == '\0')
     {
-      return false;                                        // пустая метка
+      return false;
     }
   }
   query[pos++] = 0;
   query[pos++] = 0;
-  query[pos++] = 1;                                         // QTYPE A
+  query[pos++] = 1;                                         // A
   query[pos++] = 0;
-  query[pos++] = 1;                                         // QCLASS IN
-  int queryLen = pos;
+  query[pos++] = 1;                                         // IN
 
-  WiFiUDP dnsUdp;
+  if (hostIsMdns)
+  {
+    IPAddress group(224, 0, 0, 251);
+    if (dnsUdp.beginMulticast(WiFi.localIP(), group, 5353) != 1)
+    {
+      return false;
+    }
+    dnsUdpOpen = true;
+    if (!dnsUdp.beginPacket(group, 5353) || dnsUdp.write(query, pos) != (size_t)pos || !dnsUdp.endPacket())
+    {
+      closeDns();
+      return false;
+    }
+    return true;
+  }
+
+  IPAddress dns = WiFi.dnsIP(dnsServerIndex);
+  if ((uint32_t)dns == 0)
+  {
+    dnsServerIndex ^= 1U;
+    dns = WiFi.dnsIP(dnsServerIndex);
+  }
+  if ((uint32_t)dns == 0)
+  {
+    return false;
+  }
   if (!dnsUdp.begin(41553) && !dnsUdp.begin(41554))
   {
     return false;
   }
-  if (!dnsUdp.beginPacket(dnsServer, 53) || dnsUdp.write(query, queryLen) != (size_t)queryLen || !dnsUdp.endPacket())
+  dnsUdpOpen = true;
+  if (!dnsUdp.beginPacket(dns, 53) || dnsUdp.write(query, pos) != (size_t)pos || !dnsUdp.endPacket())
   {
-    dnsUdp.stop();
+    closeDns();
+    return false;
+  }
+  return true;
+}
+
+bool MqttManager::pollDns(IPAddress& ip)
+{
+  int packetLen = dnsUdp.parsePacket();
+  if (packetLen <= 0)
+  {
     return false;
   }
 
   uint8_t* buf = (uint8_t*)malloc(512);
   if (buf == NULL)
   {
-    dnsUdp.stop();
+    char dump[32];
+    while (dnsUdp.read(dump, sizeof(dump)) > 0) {}
     return false;
   }
+  int n = dnsUdp.read(buf, 512);
+  bool ok = n >= 12
+    && buf[0] == (uint8_t)(dnsQueryId >> 8)
+    && buf[1] == (uint8_t)(dnsQueryId & 0xFF)
+    && dnsReadA(buf, n, ip);
+  free(buf);
+  return ok;
+}
 
-  bool ok = false;
-  uint32_t started = millis();
-  while (millis() - started < 1500UL)
+void MqttManager::serviceOutbound()
+{
+  if (rediscover)
   {
-    ESP.wdtFeed();
-    int packetLen = dnsUdp.parsePacket();
-    if (packetLen <= 0)
-    {
-      delay(1);
-      continue;
-    }
-    int n = dnsUdp.read(buf, 512);
-    if (n >= 12 && buf[0] == query[0] && buf[1] == query[1] && dnsReadA(buf, n, ip))
-    {
-      ok = true;
-      break;
-    }
+    rediscover = false;
+    freeDiscovery();
+    discoveryStep = 0;
+    needDiscovery = true;
   }
 
-  free(buf);
-  dnsUdp.stop();
-  return ok;
+  if (needSubCmnd)
+  {
+    if (topicInput == NULL || mqttClient->subscribe(topicInput, 1) == 0)
+    {
+      return;
+    }
+    needSubCmnd = false;
+  }
+  if (needSubHa)
+  {
+    if (mqttClient->subscribe(HaStatusTopic, 0) == 0)
+    {
+      return;
+    }
+    needSubHa = false;
+  }
+  if (needOnline)
+  {
+    if (topicAvailability == NULL || !publish(topicAvailability, MqttOnline))
+    {
+      return;                                               // TCP-буфер полон — следующий loop()
+    }
+    needOnline = false;
+  }
+  while (needDiscovery)
+  {
+    if (!publishDiscoveryStep())
+    {
+      return;                                               // TCP-буфер полон: продолжим со следующего loop(), без delay()
+    }
+  }
+  if (needToPublish)
+  {
+    publishState();
+  }
+}
+
+void MqttManager::freeDiscovery()
+{
+  if (discoveryBuf != NULL)
+  {
+    free(discoveryBuf);
+    discoveryBuf = NULL;
+  }
+  discoveryLen = 0;
+}
+
+bool MqttManager::prepareDiscovery(PGM_P payload)
+{
+  size_t len = strlen_P(payload);
+  if (len == 0 || len > 2900 || clientId == NULL || strlen(clientId) < 16)
+  {
+    return false;
+  }
+  char* buf = (char*)malloc(len + 1);
+  if (buf == NULL)
+  {
+    return false;
+  }
+  memcpy_P(buf, payload, len + 1);
+  const char* hex = clientId + strlen_P(MqttClientIdPrefix);
+  for (char* p = buf; (p = strstr(p, "XXXXXXXX")) != NULL; p += 8)
+  {
+    memcpy(p, hex, 8);
+  }
+  discoveryBuf = buf;
+  discoveryLen = len;
+  return true;
+}
+
+bool MqttManager::publishDiscoveryStep()
+{
+  if (discoveryStep >= 3)
+  {
+    needDiscovery = false;
+    return true;
+  }
+  if (discoveryBuf == NULL)
+  {
+    PGM_P payload = HA_LIGHT_CONFIG;
+    if (discoveryStep == 0)
+    {
+      snprintf_P(discoveryTopic, sizeof(discoveryTopic), PSTR("homeassistant/light/%s/config"), clientId);
+      payload = HA_LIGHT_CONFIG;
+    }
+    else if (discoveryStep == 1)
+    {
+      snprintf_P(discoveryTopic, sizeof(discoveryTopic), PSTR("homeassistant/number/%s_speed/config"), clientId);
+      payload = HA_SPEED_CONFIG;
+    }
+    else
+    {
+      snprintf_P(discoveryTopic, sizeof(discoveryTopic), PSTR("homeassistant/number/%s_scale/config"), clientId);
+      payload = HA_SCALE_CONFIG;
+    }
+    if (!prepareDiscovery(payload))
+    {
+      return false;
+    }
+  }
+  if (!publish(discoveryTopic, discoveryBuf, discoveryLen))
+  {
+    return false;                                           // буфер TCP ещё не освободился
+  }
+  freeDiscovery();
+  discoveryStep++;
+  if (discoveryStep >= 3)
+  {
+    needDiscovery = false;
+  }
+  return true;
 }
 
 bool MqttManager::dnsSkipName(const uint8_t* buf, int len, int& pos)
@@ -521,65 +860,6 @@ bool MqttManager::dnsReadA(const uint8_t* buf, int len, IPAddress& ip)
     pos += rdlen;
   }
   return false;
-}
-
-void MqttManager::publishDiscovery()
-{
-  if (clientId == NULL)
-  {
-    return;
-  }
-  char topic[72];
-  snprintf_P(topic, sizeof(topic), PSTR("homeassistant/light/%s/config"), clientId);
-  publishWithChip(topic, HA_LIGHT_CONFIG);
-  snprintf_P(topic, sizeof(topic), PSTR("homeassistant/number/%s_speed/config"), clientId);
-  publishWithChip(topic, HA_SPEED_CONFIG);
-  snprintf_P(topic, sizeof(topic), PSTR("homeassistant/number/%s_scale/config"), clientId);
-  publishWithChip(topic, HA_SCALE_CONFIG);
-}
-
-bool MqttManager::publishWithChip(const char* topic, PGM_P payload)
-{
-  size_t len = strlen_P(payload);
-  if (len == 0 || len > 2900 || clientId == NULL || strlen(clientId) < 16)
-  {
-    return false;
-  }
-  char* buf = (char*)malloc(len + 1);
-  if (buf == NULL)
-  {
-    #ifdef GENERAL_DEBUG
-    LOG.println(F("MQTT: нет памяти для discovery"));
-    #endif
-    return false;
-  }
-  memcpy_P(buf, payload, len + 1);
-  const char* hex = clientId + strlen_P(MqttClientIdPrefix);
-  for (char* p = buf; (p = strstr(p, "XXXXXXXX")) != NULL; p += 8)
-  {
-    memcpy(p, hex, 8);
-  }
-
-  bool ok = false;
-  for (uint8_t attempt = 0; attempt < 40 && !ok; attempt++)
-  {
-    ok = publish(topic, buf, len);
-    if (!ok)
-    {
-      delay(25);
-      ESP.wdtFeed();
-    }
-  }
-  free(buf);
-
-  #ifdef GENERAL_DEBUG
-  if (!ok)
-  {
-    LOG.print(F("MQTT: не отправлен discovery "));
-    LOG.println(topic);
-  }
-  #endif
-  return ok;
 }
 
 char* MqttManager::byteToHex(char *out, uint8_t value)

@@ -198,6 +198,33 @@ SendCurrentDelegate MqttManager::sendCurrentDelegate = NULL;
 uint16_t MqttManager::mqttPort = 1883U;
 char* MqttManager::topicAvailability = NULL;
 bool MqttManager::enabled = false;
+bool MqttManager::hostIsNumeric = false;
+bool MqttManager::hostIsMdns = false;
+IPAddress MqttManager::numericIp;
+IPAddress MqttManager::lastGoodIp;
+bool MqttManager::hasLastGoodIp = false;
+IPAddress MqttManager::connectedIp;
+bool MqttManager::hasConnectedIp = false;
+uint32_t MqttManager::nextConnectAt = 0;
+uint32_t MqttManager::connectBackoff = 2000UL;
+uint32_t MqttManager::nextDnsAt = 0;
+uint32_t MqttManager::dnsBackoff = 2000UL;
+uint32_t MqttManager::dnsStarted = 0;
+bool MqttManager::dnsWaiting = false;
+WiFiUDP MqttManager::dnsUdp;
+bool MqttManager::dnsUdpOpen = false;
+uint16_t MqttManager::dnsQueryId = 0;
+uint8_t MqttManager::dnsServerIndex = 0;
+bool MqttManager::needSubCmnd = false;
+bool MqttManager::needSubHa = false;
+bool MqttManager::needOnline = false;
+bool MqttManager::needDiscovery = false;
+bool MqttManager::rediscover = false;
+bool MqttManager::linkDown = false;
+uint8_t MqttManager::discoveryStep = 0;
+char* MqttManager::discoveryBuf = NULL;
+size_t MqttManager::discoveryLen = 0;
+char MqttManager::discoveryTopic[72] = {};
 #endif
 
 WiFiManagerParameter* CaptivePortalManager::hostParam = NULL;
@@ -512,23 +539,11 @@ void loop()
   #if USE_MQTT
   if (MqttManager::enabled && mqttClient != NULL)
   {
-    if (WiFi.isConnected() && !mqttClient->connected())
+    if (MqttManager::needToPublish && inputBuffer[0] != '\0')
     {
-      MqttManager::mqttConnect();                           // каждый вызов заново резолвит хост (DNS или IP) и сам ограничивает частоту попыток
+      processInputBuffer(inputBuffer, MqttManager::mqttBuffer, true);
     }
-
-    if (MqttManager::needToPublish)
-    {
-      if (strlen(inputBuffer) > 0)                          // команда из MQTT; составные payload режутся внутри processInputBuffer
-      {
-        processInputBuffer(inputBuffer, MqttManager::mqttBuffer, true);
-      }
-
-      if (mqttClient->connected())
-      {
-        MqttManager::publishState();
-      }
-    }
+    MqttManager::mqttLoop();                                // DNS, реконнект и публикации — без delay() и не из MQTT-callback
   }
 
   handleMqttHttp();
