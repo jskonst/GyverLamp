@@ -229,6 +229,9 @@ char MqttManager::stateQueued[2][MAX_UDP_BUFFER_SIZE] = {};
 uint8_t MqttManager::stateQHead = 0;
 uint8_t MqttManager::stateQCount = 0;
 bool MqttManager::stateBusy = false;
+uint32_t MqttManager::stateBusySince = 0;
+bool MqttManager::mqttConnecting = false;
+uint32_t MqttManager::connectStartedAt = 0;
 #endif
 
 WiFiManagerParameter* CaptivePortalManager::hostParam = NULL;
@@ -452,6 +455,7 @@ void setup()
 
     LOG.print(F("IP адрес: "));
     LOG.println(WiFi.localIP());
+    WiFi.setSleepMode(WIFI_NONE_SLEEP);                     // питание от сети; модемный сон раздувает задержку Wi-Fi
   }
   ESP.wdtFeed();
 

@@ -168,6 +168,7 @@ void resolveNtpServerAddress(bool &ntpServerAddressResolved)              // ф�
     #endif
 
     ntpServerAddressResolved = true;
+    timeClient.setPoolServerIP(ntpServerIp);                               // дальше NTP-запрос идёт на IP, без повторного hostByName на 10 с
   }
 }
 

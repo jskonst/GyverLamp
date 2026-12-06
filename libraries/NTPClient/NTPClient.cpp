@@ -177,6 +177,13 @@ void NTPClient::setPoolServerName(const char* poolServerName) {
     this->_poolServerName = poolServerName;
 }
 
+void NTPClient::setPoolServerIP(IPAddress poolServerIP) {
+    this->_poolServerIP = poolServerIP;
+    // beginPacket(hostname) внутри ядра вызывает hostByName без короткого таймаута (до 10 с)
+    // и на это время останавливает loop(), в том числе MQTT keepalive.
+    this->_poolServerName = nullptr;
+}
+
 void NTPClient::sendNTPPacket() {
   // set all bytes in the buffer to 0
   memset(this->_packetBuffer, 0, NTP_PACKET_SIZE);

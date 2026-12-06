@@ -43,6 +43,8 @@ static const uint32_t MQTT_BACKOFF_MIN_MS        = 2000UL;
 static const uint32_t MQTT_BACKOFF_MAX_MS        = 60000UL;
 static const uint32_t MQTT_DNS_WAIT_MS           = 300UL;
 static const uint32_t MQTT_DNS_REFRESH_MS        = 180000UL;
+static const uint32_t MQTT_CONNECT_TIMEOUT_MS    = 10000UL;
+static const uint32_t MQTT_STATE_ACK_TIMEOUT_MS  = 5000UL;
 
 // Один слот discovery живёт, пока lwIP не отпустил указатели (до disconnect).
 // AsyncMqttClient 0.8.2 пишет в TCP без TCP_WRITE_FLAG_COPY.
@@ -94,6 +96,8 @@ class MqttManager
     static bool hasConnectedIp;
     static uint32_t nextConnectAt;
     static uint32_t connectBackoff;
+    static bool mqttConnecting;
+    static uint32_t connectStartedAt;
     static uint32_t nextDnsAt;
     static uint32_t dnsBackoff;
     static uint32_t dnsStarted;
@@ -116,6 +120,7 @@ class MqttManager
     static uint8_t stateQHead;
     static uint8_t stateQCount;
     static bool stateBusy;
+    static uint32_t stateBusySince;
     static void serviceDns();
     static void serviceConnect();
     static void serviceOutbound();
@@ -162,7 +167,10 @@ void MqttManager::setupMqtt(AsyncMqttClient* mqttClient, char* lampInputBuffer, 
   }
   allocStr(&clientId, clientIdBuf);
   MqttManager::mqttClient->setClientId(clientId);
-  MqttManager::mqttClient->setKeepAlive(15);
+  // Пинг шлётся из tcp_poll примерно на 0.7*keepalive. 15 с на живой лампе не хватало:
+  // кадр FastLED глушит прерывания, NTP/DNS занимают loop, модемный сон задерживает пакеты.
+  // 30 с → брокер (1.5*keepalive) ждёт около 45 с.
+  MqttManager::mqttClient->setKeepAlive(30);
   MqttManager::mqttClient->setCleanSession(true);
 
   if (MqttManager::mqttUser != NULL)
@@ -269,6 +277,11 @@ void MqttManager::mqttLoop()
     return;
   }
 
+  if (WiFi.getSleepMode() != WIFI_NONE_SLEEP)
+  {
+    WiFi.setSleepMode(WIFI_NONE_SLEEP);                     // лампа от сети: модемный сон давал RTT до ~130 мс и душил MQTT
+  }
+
   serviceDns();
   serviceConnect();
 
@@ -323,6 +336,11 @@ void MqttManager::noteResolved(const IPAddress& ip)
     nextDnsAt = millis() + MQTT_BACKOFF_MIN_MS;
     if (changed)
     {
+      if (mqttConnecting)
+      {
+        mqttConnecting = false;
+        mqttClient->disconnect(true);                       // рукопожатие шло на старый IP
+      }
       connectBackoff = MQTT_BACKOFF_MIN_MS;
       nextConnectAt = millis();
     }
@@ -392,6 +410,19 @@ void MqttManager::serviceConnect()
 {
   if (mqttClient->connected())
   {
+    mqttConnecting = false;
+    return;
+  }
+  // connected() ложен и на рукопожатии TCP/CONNACK. Повторный connect() через 2 с
+  // открывал второй сокет: брокер писал session taken over и рвал сессию до PINGREQ.
+  if (mqttConnecting)
+  {
+    if (millis() - connectStartedAt < MQTT_CONNECT_TIMEOUT_MS)
+    {
+      return;
+    }
+    mqttConnecting = false;
+    mqttClient->disconnect(true);                           // onMqttDisconnect отложит следующую попытку
     return;
   }
   if ((int32_t)(millis() - nextConnectAt) < 0)
@@ -412,9 +443,8 @@ void MqttManager::serviceConnect()
 
   mqttClient->setServer(lastGoodIp, mqttPort);
   mqttClient->connect();
-  uint32_t wait = connectBackoff;
-  growBackoff(connectBackoff);
-  nextConnectAt = millis() + wait;
+  mqttConnecting = true;
+  connectStartedAt = millis();
 }
 
 bool MqttManager::publish(const char *topic, const char *value, size_t length, uint8_t publishQos)
@@ -457,6 +487,7 @@ void MqttManager::onMqttConnect(bool sessionPresent)
   LOG.println(F("Подключено к MQTT брокеру"));
   #endif
   mqttLastConnectingAttempt = 0;
+  mqttConnecting = false;
   connectBackoff = MQTT_BACKOFF_MIN_MS;
   linkDown = false;
   freeDiscovery();
@@ -479,7 +510,13 @@ void MqttManager::onMqttDisconnect(AsyncMqttClientDisconnectReason reason)
   (void)reason;
   linkDown = true;
   hasConnectedIp = false;
+  mqttConnecting = false;
   stateBusy = false;                                        // TCP-соединения больше нет, указатели не удерживаются
+  {
+    uint32_t wait = connectBackoff;
+    growBackoff(connectBackoff);
+    nextConnectAt = millis() + wait;
+  }
   #ifdef GENERAL_DEBUG
   LOG.println(F("Отключено от MQTT брокера"));
   #endif
@@ -562,6 +599,10 @@ void MqttManager::enqueueState(const char* text)
 
 void MqttManager::flushState()
 {
+  if (stateBusy && millis() - stateBusySince >= MQTT_STATE_ACK_TIMEOUT_MS)
+  {
+    stateBusy = false;                                      // PUBACK не пришёл, но TCP жив — иначе очередь состояния замирает
+  }
   if (stateBusy || stateQCount == 0 || mqttClient == NULL || !mqttClient->connected() || topicOutput == NULL)
   {
     return;
@@ -576,6 +617,7 @@ void MqttManager::flushState()
   stateQHead = (uint8_t)((stateQHead + 1) % 2);
   stateQCount--;
   stateBusy = true;
+  stateBusySince = millis();
 }
 
 void MqttManager::publishState()

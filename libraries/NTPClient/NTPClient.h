@@ -43,6 +43,7 @@ class NTPClient {
      * @param poolServerName
      */
     void setPoolServerName(const char* poolServerName);
+    void setPoolServerIP(IPAddress poolServerIP);
 
     /**
      * Starts the underlying UDP client with the default local port
